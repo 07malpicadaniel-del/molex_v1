@@ -119,4 +119,12 @@ impl MolexInputClient {
         let btn = if is_right_click { "RIGHT" } else { "LEFT" };
         self.send_click(x_percent, y_percent, btn);
     }
+
+    pub fn send_key_event(&self, linux_keycode: u16, state: i32) {
+        self.send_key(linux_keycode, state);
+    }
+
+    pub fn send_monitor_switch(&self, monitor: String) {
+        self.send_set_monitor(&monitor);
+    }
 }

@@ -177,13 +177,22 @@ if [[ -e /dev/dri/renderD128 ]] && [[ ! -r /dev/dri/renderD128 || ! -w /dev/dri/
     echo "⚠️  Sin permisos RW en /dev/dri/renderD128 para $(id -un); verifica pertenecer a los grupos 'video' y 'render'." >&2
 fi
 
-# Evitar instancias duplicadas si el compositor recarga su configuración
+# Evitar instancias duplicadas si el compositor y systemd lanzan molex-host-up a la vez
+LOCK_FILE="${XDG_RUNTIME_DIR}/molex-daemon.lock"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        echo "ℹ️  molex_daemon ya posee el lock ($LOCK_FILE)."
+        exit 0
+    fi
+fi
+
 if pgrep -u "$(id -u)" -x molex_daemon >/dev/null 2>&1; then
     echo "ℹ️  molex_daemon ya se encuentra en ejecución."
     exit 0
 fi
 
-# 3. Lanzar molex_daemon en 0.0.0.0:9090 (UDP input) y 0.0.0.0:9091 (TCP video H.264)
+# 3. Lanzar molex_daemon en 0.0.0.0:9090 (UDP input) y 0.0.0.0:9091 (TCP/TLS 1.3 video H.264)
 exec /usr/local/bin/molex_daemon --input-port 9090 --video-port 9091 "$@"
 EOF
 

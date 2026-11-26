@@ -732,6 +732,10 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -757,6 +761,10 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_client_fn_constructor_molexinputclient_new(`host`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
+    fun uniffi_client_fn_method_molexinputclient_send_key_event(`ptr`: Pointer,`linuxKeycode`: Short,`state`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_client_fn_method_molexinputclient_send_monitor_switch(`ptr`: Pointer,`monitor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_client_fn_method_molexinputclient_send_mouse_click(`ptr`: Pointer,`xPercent`: Float,`yPercent`: Float,`isRightClick`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_client_fn_method_molexinputclient_send_mouse_move(`ptr`: Pointer,`xPercent`: Float,`yPercent`: Float,uniffi_out_err: UniffiRustCallStatus, 
@@ -887,6 +895,10 @@ internal interface UniffiLib : Library {
     ): Unit
     fun ffi_client_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_client_checksum_method_molexinputclient_send_key_event(
+    ): Short
+    fun uniffi_client_checksum_method_molexinputclient_send_monitor_switch(
+    ): Short
     fun uniffi_client_checksum_method_molexinputclient_send_mouse_click(
     ): Short
     fun uniffi_client_checksum_method_molexinputclient_send_mouse_move(
@@ -920,6 +932,12 @@ private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
 
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: UniffiLib) {
+    if (lib.uniffi_client_checksum_method_molexinputclient_send_key_event() != 58221.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_client_checksum_method_molexinputclient_send_monitor_switch() != 37453.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_client_checksum_method_molexinputclient_send_mouse_click() != 30341.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1011,6 +1029,75 @@ public object FfiConverterUShort: FfiConverter<UShort, Short> {
 
     override fun write(value: UShort, buf: ByteBuffer) {
         buf.putShort(value.toShort())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterUInt: FfiConverter<UInt, Int> {
+    override fun lift(value: Int): UInt {
+        return value.toUInt()
+    }
+
+    override fun read(buf: ByteBuffer): UInt {
+        return lift(buf.getInt())
+    }
+
+    override fun lower(value: UInt): Int {
+        return value.toInt()
+    }
+
+    override fun allocationSize(value: UInt) = 4UL
+
+    override fun write(value: UInt, buf: ByteBuffer) {
+        buf.putInt(value.toInt())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterInt: FfiConverter<Int, Int> {
+    override fun lift(value: Int): Int {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Int {
+        return buf.getInt()
+    }
+
+    override fun lower(value: Int): Int {
+        return value
+    }
+
+    override fun allocationSize(value: Int) = 4UL
+
+    override fun write(value: Int, buf: ByteBuffer) {
+        buf.putInt(value)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterULong: FfiConverter<ULong, Long> {
+    override fun lift(value: Long): ULong {
+        return value.toULong()
+    }
+
+    override fun read(buf: ByteBuffer): ULong {
+        return lift(buf.getLong())
+    }
+
+    override fun lower(value: ULong): Long {
+        return value.toLong()
+    }
+
+    override fun allocationSize(value: ULong) = 8UL
+
+    override fun write(value: ULong, buf: ByteBuffer) {
+        buf.putLong(value.toLong())
     }
 }
 
@@ -1281,6 +1368,10 @@ private class JavaLangRefCleanable(
 }
 public interface MolexInputClientInterface {
     
+    fun `sendKeyEvent`(`linuxKeycode`: kotlin.UShort, `state`: kotlin.Int)
+    
+    fun `sendMonitorSwitch`(`monitor`: kotlin.String)
+    
     fun `sendMouseClick`(`xPercent`: kotlin.Float, `yPercent`: kotlin.Float, `isRightClick`: kotlin.Boolean)
     
     fun `sendMouseMove`(`xPercent`: kotlin.Float, `yPercent`: kotlin.Float)
@@ -1375,6 +1466,28 @@ open class MolexInputClient: Disposable, AutoCloseable, MolexInputClientInterfac
             UniffiLib.INSTANCE.uniffi_client_fn_clone_molexinputclient(pointer!!, status)
         }
     }
+
+    override fun `sendKeyEvent`(`linuxKeycode`: kotlin.UShort, `state`: kotlin.Int)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_client_fn_method_molexinputclient_send_key_event(
+        it, FfiConverterUShort.lower(`linuxKeycode`),FfiConverterInt.lower(`state`),_status)
+}
+    }
+    
+    
+
+    override fun `sendMonitorSwitch`(`monitor`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_client_fn_method_molexinputclient_send_monitor_switch(
+        it, FfiConverterString.lower(`monitor`),_status)
+}
+    }
+    
+    
 
     override fun `sendMouseClick`(`xPercent`: kotlin.Float, `yPercent`: kotlin.Float, `isRightClick`: kotlin.Boolean)
         = 
@@ -1723,6 +1836,212 @@ public object FfiConverterTypeMolexVideoClient: FfiConverter<MolexVideoClient, P
 
 
 
+data class DesktopMetrics (
+    var `osInfo`: kotlin.String, 
+    var `hostname`: kotlin.String, 
+    var `uptime`: kotlin.String, 
+    var `cpuModel`: kotlin.String, 
+    var `cpuPercent`: kotlin.Float, 
+    var `ramUsedMb`: kotlin.ULong, 
+    var `ramTotalMb`: kotlin.ULong, 
+    var `ramUsage`: kotlin.String, 
+    var `gpuInfo`: kotlin.String, 
+    var `gpuTempC`: kotlin.Float?, 
+    var `gpuUtilPercent`: kotlin.Float?, 
+    var `gpuVramUsage`: kotlin.String?, 
+    var `networkStatus`: kotlin.String, 
+    var `compositor`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeDesktopMetrics: FfiConverterRustBuffer<DesktopMetrics> {
+    override fun read(buf: ByteBuffer): DesktopMetrics {
+        return DesktopMetrics(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterFloat.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalFloat.read(buf),
+            FfiConverterOptionalFloat.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DesktopMetrics) = (
+            FfiConverterString.allocationSize(value.`osInfo`) +
+            FfiConverterString.allocationSize(value.`hostname`) +
+            FfiConverterString.allocationSize(value.`uptime`) +
+            FfiConverterString.allocationSize(value.`cpuModel`) +
+            FfiConverterFloat.allocationSize(value.`cpuPercent`) +
+            FfiConverterULong.allocationSize(value.`ramUsedMb`) +
+            FfiConverterULong.allocationSize(value.`ramTotalMb`) +
+            FfiConverterString.allocationSize(value.`ramUsage`) +
+            FfiConverterString.allocationSize(value.`gpuInfo`) +
+            FfiConverterOptionalFloat.allocationSize(value.`gpuTempC`) +
+            FfiConverterOptionalFloat.allocationSize(value.`gpuUtilPercent`) +
+            FfiConverterOptionalString.allocationSize(value.`gpuVramUsage`) +
+            FfiConverterString.allocationSize(value.`networkStatus`) +
+            FfiConverterString.allocationSize(value.`compositor`)
+    )
+
+    override fun write(value: DesktopMetrics, buf: ByteBuffer) {
+            FfiConverterString.write(value.`osInfo`, buf)
+            FfiConverterString.write(value.`hostname`, buf)
+            FfiConverterString.write(value.`uptime`, buf)
+            FfiConverterString.write(value.`cpuModel`, buf)
+            FfiConverterFloat.write(value.`cpuPercent`, buf)
+            FfiConverterULong.write(value.`ramUsedMb`, buf)
+            FfiConverterULong.write(value.`ramTotalMb`, buf)
+            FfiConverterString.write(value.`ramUsage`, buf)
+            FfiConverterString.write(value.`gpuInfo`, buf)
+            FfiConverterOptionalFloat.write(value.`gpuTempC`, buf)
+            FfiConverterOptionalFloat.write(value.`gpuUtilPercent`, buf)
+            FfiConverterOptionalString.write(value.`gpuVramUsage`, buf)
+            FfiConverterString.write(value.`networkStatus`, buf)
+            FfiConverterString.write(value.`compositor`, buf)
+    }
+}
+
+
+
+/**
+ * Perfil extendido de dispositivo para gestión completa de red, Tailscale y Wake-on-LAN.
+ */
+data class DeviceProfile (
+    var `id`: kotlin.String, 
+    var `name`: kotlin.String, 
+    var `host`: kotlin.String, 
+    var `tailscaleIp`: kotlin.String?, 
+    var `macAddress`: kotlin.String?, 
+    var `broadcastIp`: kotlin.String?, 
+    var `wolRelayHost`: kotlin.String?, 
+    var `sshPort`: kotlin.UShort, 
+    var `videoPort`: kotlin.UShort, 
+    var `inputPort`: kotlin.UShort, 
+    var `username`: kotlin.String, 
+    var `password`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeDeviceProfile: FfiConverterRustBuffer<DeviceProfile> {
+    override fun read(buf: ByteBuffer): DeviceProfile {
+        return DeviceProfile(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DeviceProfile) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`host`) +
+            FfiConverterOptionalString.allocationSize(value.`tailscaleIp`) +
+            FfiConverterOptionalString.allocationSize(value.`macAddress`) +
+            FfiConverterOptionalString.allocationSize(value.`broadcastIp`) +
+            FfiConverterOptionalString.allocationSize(value.`wolRelayHost`) +
+            FfiConverterUShort.allocationSize(value.`sshPort`) +
+            FfiConverterUShort.allocationSize(value.`videoPort`) +
+            FfiConverterUShort.allocationSize(value.`inputPort`) +
+            FfiConverterString.allocationSize(value.`username`) +
+            FfiConverterOptionalString.allocationSize(value.`password`)
+    )
+
+    override fun write(value: DeviceProfile, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`host`, buf)
+            FfiConverterOptionalString.write(value.`tailscaleIp`, buf)
+            FfiConverterOptionalString.write(value.`macAddress`, buf)
+            FfiConverterOptionalString.write(value.`broadcastIp`, buf)
+            FfiConverterOptionalString.write(value.`wolRelayHost`, buf)
+            FfiConverterUShort.write(value.`sshPort`, buf)
+            FfiConverterUShort.write(value.`videoPort`, buf)
+            FfiConverterUShort.write(value.`inputPort`, buf)
+            FfiConverterString.write(value.`username`, buf)
+            FfiConverterOptionalString.write(value.`password`, buf)
+    }
+}
+
+
+
+data class MonitorInfo (
+    var `name`: kotlin.String, 
+    var `width`: kotlin.UInt, 
+    var `height`: kotlin.UInt, 
+    var `refreshHz`: kotlin.UInt, 
+    var `focused`: kotlin.Boolean, 
+    var `compositor`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMonitorInfo: FfiConverterRustBuffer<MonitorInfo> {
+    override fun read(buf: ByteBuffer): MonitorInfo {
+        return MonitorInfo(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MonitorInfo) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterUInt.allocationSize(value.`width`) +
+            FfiConverterUInt.allocationSize(value.`height`) +
+            FfiConverterUInt.allocationSize(value.`refreshHz`) +
+            FfiConverterBoolean.allocationSize(value.`focused`) +
+            FfiConverterString.allocationSize(value.`compositor`)
+    )
+
+    override fun write(value: MonitorInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterUInt.write(value.`width`, buf)
+            FfiConverterUInt.write(value.`height`, buf)
+            FfiConverterUInt.write(value.`refreshHz`, buf)
+            FfiConverterBoolean.write(value.`focused`, buf)
+            FfiConverterString.write(value.`compositor`, buf)
+    }
+}
+
+
+
+/**
+ * Perfil legado compatible 1:1 con los bindings UniFFI actuales de `app/` (Android).
+ */
 data class ServerProfile (
     var `host`: kotlin.String, 
     var `port`: kotlin.UShort, 
@@ -1807,6 +2126,118 @@ public object FfiConverterTypeSystemMetrics: FfiConverterRustBuffer<SystemMetric
 
 
 
+data class TailscalePeer (
+    var `id`: kotlin.String, 
+    var `hostname`: kotlin.String, 
+    var `dnsName`: kotlin.String, 
+    var `os`: kotlin.String, 
+    var `tailscaleIps`: List<kotlin.String>, 
+    var `primaryIp`: kotlin.String?, 
+    var `online`: kotlin.Boolean, 
+    var `active`: kotlin.Boolean, 
+    var `curAddr`: kotlin.String, 
+    var `relay`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTailscalePeer: FfiConverterRustBuffer<TailscalePeer> {
+    override fun read(buf: ByteBuffer): TailscalePeer {
+        return TailscalePeer(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TailscalePeer) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`hostname`) +
+            FfiConverterString.allocationSize(value.`dnsName`) +
+            FfiConverterString.allocationSize(value.`os`) +
+            FfiConverterSequenceString.allocationSize(value.`tailscaleIps`) +
+            FfiConverterOptionalString.allocationSize(value.`primaryIp`) +
+            FfiConverterBoolean.allocationSize(value.`online`) +
+            FfiConverterBoolean.allocationSize(value.`active`) +
+            FfiConverterString.allocationSize(value.`curAddr`) +
+            FfiConverterString.allocationSize(value.`relay`)
+    )
+
+    override fun write(value: TailscalePeer, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`hostname`, buf)
+            FfiConverterString.write(value.`dnsName`, buf)
+            FfiConverterString.write(value.`os`, buf)
+            FfiConverterSequenceString.write(value.`tailscaleIps`, buf)
+            FfiConverterOptionalString.write(value.`primaryIp`, buf)
+            FfiConverterBoolean.write(value.`online`, buf)
+            FfiConverterBoolean.write(value.`active`, buf)
+            FfiConverterString.write(value.`curAddr`, buf)
+            FfiConverterString.write(value.`relay`, buf)
+    }
+}
+
+
+
+data class TailscaleStatus (
+    var `backendState`: kotlin.String, 
+    var `isRunning`: kotlin.Boolean, 
+    var `authUrl`: kotlin.String?, 
+    var `selfHostname`: kotlin.String, 
+    var `selfIps`: List<kotlin.String>, 
+    var `peers`: List<TailscalePeer>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTailscaleStatus: FfiConverterRustBuffer<TailscaleStatus> {
+    override fun read(buf: ByteBuffer): TailscaleStatus {
+        return TailscaleStatus(
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceTypeTailscalePeer.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TailscaleStatus) = (
+            FfiConverterString.allocationSize(value.`backendState`) +
+            FfiConverterBoolean.allocationSize(value.`isRunning`) +
+            FfiConverterOptionalString.allocationSize(value.`authUrl`) +
+            FfiConverterString.allocationSize(value.`selfHostname`) +
+            FfiConverterSequenceString.allocationSize(value.`selfIps`) +
+            FfiConverterSequenceTypeTailscalePeer.allocationSize(value.`peers`)
+    )
+
+    override fun write(value: TailscaleStatus, buf: ByteBuffer) {
+            FfiConverterString.write(value.`backendState`, buf)
+            FfiConverterBoolean.write(value.`isRunning`, buf)
+            FfiConverterOptionalString.write(value.`authUrl`, buf)
+            FfiConverterString.write(value.`selfHostname`, buf)
+            FfiConverterSequenceString.write(value.`selfIps`, buf)
+            FfiConverterSequenceTypeTailscalePeer.write(value.`peers`, buf)
+    }
+}
+
+
+
 
 
 sealed class MolexException: kotlin.Exception() {
@@ -1870,6 +2301,38 @@ public object FfiConverterTypeMolexError : FfiConverterRustBuffer<MolexException
 /**
  * @suppress
  */
+public object FfiConverterOptionalFloat: FfiConverterRustBuffer<kotlin.Float?> {
+    override fun read(buf: ByteBuffer): kotlin.Float? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterFloat.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.Float?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterFloat.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.Float?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterFloat.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?> {
     override fun read(buf: ByteBuffer): kotlin.String? {
         if (buf.get().toInt() == 0) {
@@ -1920,6 +2383,34 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeTailscalePeer: FfiConverterRustBuffer<List<TailscalePeer>> {
+    override fun read(buf: ByteBuffer): List<TailscalePeer> {
+        val len = buf.getInt()
+        return List<TailscalePeer>(len) {
+            FfiConverterTypeTailscalePeer.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<TailscalePeer>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeTailscalePeer.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<TailscalePeer>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeTailscalePeer.write(it, buf)
         }
     }
 }

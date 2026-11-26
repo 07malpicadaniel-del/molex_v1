@@ -158,11 +158,19 @@ pub fn detect_monitors() -> Vec<DetectedMonitor> {
     }
 
     // 2. Niri (`niri msg -j outputs` o `niri msg outputs`)
+    let niri_focused = Command::new("niri")
+        .args(["msg", "-j", "focused-output"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_niri_focused_output_name(&String::from_utf8_lossy(&o.stdout)));
+
     if let Ok(out) = Command::new("niri").args(["msg", "-j", "outputs"]).output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
-            let parsed = parse_niri_outputs_json(&text);
+            let mut parsed = parse_niri_outputs_json(&text);
             if !parsed.is_empty() {
+                apply_focused_output(&mut parsed, niri_focused.as_deref());
                 return parsed;
             }
         }
@@ -170,8 +178,9 @@ pub fn detect_monitors() -> Vec<DetectedMonitor> {
     if let Ok(out) = Command::new("niri").args(["msg", "outputs"]).output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
-            let parsed = parse_niri_outputs_text(&text);
+            let mut parsed = parse_niri_outputs_text(&text);
             if !parsed.is_empty() {
+                apply_focused_output(&mut parsed, niri_focused.as_deref());
                 return parsed;
             }
         }
@@ -291,6 +300,25 @@ pub fn parse_hyprland_monitors_text(raw: &str) -> Vec<DetectedMonitor> {
         monitors.push(m);
     }
     monitors
+}
+
+pub fn parse_niri_focused_output_name(raw: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(raw.trim()).ok()?;
+    val.get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn apply_focused_output(monitors: &mut [DetectedMonitor], focused_name: Option<&str>) {
+    let Some(target) = focused_name else {
+        return;
+    };
+    if monitors.iter().any(|m| m.name == target) {
+        for m in monitors.iter_mut() {
+            m.focused = m.name == target;
+        }
+    }
 }
 
 pub fn parse_niri_outputs_json(raw: &str) -> Vec<DetectedMonitor> {
@@ -475,5 +503,22 @@ mod tests {
         assert_eq!(n[0].name, "eDP-1");
         assert_eq!(n[0].width, 1920);
         assert_eq!(n[0].refresh_hz, 144);
+    }
+
+    #[test]
+    fn applies_niri_focused_output_over_alphabetical_order() {
+        let outputs_json = r#"{
+            "HDMI-A-1": {"name": "HDMI-A-1", "current_mode": 0, "modes": [{"width": 1920, "height": 1080, "refresh_rate": 60000}]},
+            "HDMI-A-2": {"name": "HDMI-A-2", "current_mode": 0, "modes": [{"width": 2560, "height": 1080, "refresh_rate": 60000}]}
+        }"#;
+        let focused_json = r#"{"name": "HDMI-A-2"}"#;
+
+        let mut monitors = parse_niri_outputs_json(outputs_json);
+        let focused = parse_niri_focused_output_name(focused_json);
+        apply_focused_output(&mut monitors, focused.as_deref());
+
+        let best = select_best_monitor(&monitors);
+        assert_eq!(best.name, "HDMI-A-2");
+        assert!(best.focused);
     }
 }

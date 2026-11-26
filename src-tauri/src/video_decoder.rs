@@ -11,6 +11,10 @@ use ffmpeg_next::format::Pixel;
 use ffmpeg_next::frame::Video as VideoFrame;
 use ffmpeg_next::software::scaling::{Context as ScalerContext, Flags as ScalerFlags};
 use futures_util::{SinkExt, StreamExt};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -24,6 +28,8 @@ static FFMPEG_INIT: Once = Once::new();
 pub struct StreamStats {
     pub active: bool,
     pub connected: bool,
+    #[serde(default)]
+    pub encrypted: bool,
     pub host: String,
     pub port: u16,
     pub width: u32,
@@ -261,6 +267,90 @@ impl VideoPipeline {
     }
 }
 
+#[derive(Debug)]
+struct MolexSelfSignedCertVerifier {
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl MolexSelfSignedCertVerifier {
+    fn new() -> Self {
+        Self {
+            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        }
+    }
+}
+
+impl ServerCertVerifier for MolexSelfSignedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+enum VideoReader {
+    Tls(rustls::StreamOwned<ClientConnection, TcpStream>),
+    Plain(TcpStream),
+}
+
+impl VideoReader {
+    fn is_encrypted(&self) -> bool {
+        matches!(self, VideoReader::Tls(_))
+    }
+}
+
+impl Read for VideoReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            VideoReader::Tls(tls) => tls.read(buf),
+            VideoReader::Plain(tcp) => tcp.read(buf),
+        }
+    }
+}
+
+enum ConnectVideoError {
+    ImmediateZeroBytesEof,
+    Message(String),
+}
+
+fn build_tls_client_config() -> Result<Arc<ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| format!("Error configurando TLS 1.3 cliente: {}", e))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(MolexSelfSignedCertVerifier::new()))
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
 fn connect_tcp_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
     let target = format!("{}:{}", host.trim(), port);
     let addrs: Vec<SocketAddr> = target
@@ -283,6 +373,55 @@ fn connect_tcp_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<
         }
     }
     Err(format!("No se pudo conectar a {}: {}", target, last_err))
+}
+
+fn connect_video_stream(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<VideoReader, ConnectVideoError> {
+    let mut tcp =
+        connect_tcp_with_timeout(host, port, timeout).map_err(ConnectVideoError::Message)?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let tls_cfg = build_tls_client_config().map_err(ConnectVideoError::Message)?;
+    let server_name = ServerName::try_from("molex.local")
+        .map_err(|e| ConnectVideoError::Message(e.to_string()))?;
+    let mut conn = ClientConnection::new(tls_cfg, server_name)
+        .map_err(|e| ConnectVideoError::Message(format!("Error iniciando TLS: {}", e)))?;
+
+    let mut fallback_to_plain = false;
+    while conn.is_handshaking() {
+        match conn.complete_io(&mut tcp) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(ConnectVideoError::ImmediateZeroBytesEof);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                // El servidor remoto envió bytes H.264 sin TLS (daemon legacy)
+                fallback_to_plain = true;
+                break;
+            }
+            Err(e) => {
+                return Err(ConnectVideoError::Message(format!(
+                    "Error en handshake TLS con {}:{}: {}",
+                    host, port, e
+                )));
+            }
+        }
+    }
+
+    if fallback_to_plain {
+        drop(tcp);
+        let plain =
+            connect_tcp_with_timeout(host, port, timeout).map_err(ConnectVideoError::Message)?;
+        return Ok(VideoReader::Plain(plain));
+    }
+
+    let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = tcp.set_write_timeout(None);
+    Ok(VideoReader::Tls(rustls::StreamOwned::new(conn, tcp)))
 }
 
 fn pack_yuv420p_packet(
@@ -374,67 +513,80 @@ fn run_stream_loop_with_delay(
     let mut zero_byte_failures: u32 = 0;
 
     while running.load(Ordering::Relaxed) {
-        match connect_tcp_with_timeout(&host, port, Duration::from_secs(4)) {
-            Ok(mut tcp) => {
+        let session_result = match connect_video_stream(&host, port, Duration::from_secs(4)) {
+            Ok(mut reader) => {
+                let encrypted = reader.is_encrypted();
                 if let Ok(mut s) = stats_ref.lock() {
                     s.connected = true;
+                    s.encrypted = encrypted;
                     s.error = None;
                 }
-
-                match decode_tcp_h264_session(
-                    &mut tcp,
+                decode_tcp_h264_session(
+                    &mut reader,
                     decoder_threads,
                     &running,
                     &latest_frame,
                     &frame_seq_tx,
                     &stats_ref,
-                ) {
-                    Ok(()) => {
-                        zero_byte_failures = 0;
+                )
+            }
+            Err(ConnectVideoError::ImmediateZeroBytesEof) => {
+                Err(StreamSessionError::ImmediateZeroBytesEof)
+            }
+            Err(ConnectVideoError::Message(err)) => {
+                if let Ok(mut s) = stats_ref.lock() {
+                    s.connected = false;
+                    s.encrypted = false;
+                    s.error = Some(err);
+                }
+                Ok(())
+            }
+        };
+
+        match session_result {
+            Ok(()) => {
+                if stats_ref.lock().map(|s| s.connected).unwrap_or(false) {
+                    zero_byte_failures = 0;
+                }
+            }
+            Err(StreamSessionError::ImmediateZeroBytesEof) => {
+                zero_byte_failures += 1;
+                if zero_byte_failures >= MAX_ZERO_BYTE_FAILURES {
+                    if let Ok(mut s) = stats_ref.lock() {
+                        s.active = false;
+                        s.connected = false;
+                        s.encrypted = false;
+                        s.error = Some(
+                            "El servidor cerró el stream con 0 bytes (posible fallo de codificador VA-API/NVENC en el host)"
+                                .to_string(),
+                        );
                     }
-                    Err(StreamSessionError::ImmediateZeroBytesEof) => {
-                        zero_byte_failures += 1;
-                        if zero_byte_failures >= MAX_ZERO_BYTE_FAILURES {
-                            if let Ok(mut s) = stats_ref.lock() {
-                                s.active = false;
-                                s.connected = false;
-                                s.error = Some(
-                                    "El servidor cerró el stream con 0 bytes (posible fallo de codificador VA-API/NVENC en el host)"
-                                        .to_string(),
-                                );
-                            }
-                            break;
-                        }
-                        if running.load(Ordering::Relaxed) {
-                            if let Ok(mut s) = stats_ref.lock() {
-                                s.connected = false;
-                                s.error = Some(format!(
-                                    "El servidor cerró el stream con 0 bytes (intento {}/{})",
-                                    zero_byte_failures, MAX_ZERO_BYTE_FAILURES
-                                ));
-                            }
-                        }
-                    }
-                    Err(StreamSessionError::Other {
-                        message,
-                        received_bytes,
-                    }) => {
-                        if received_bytes > 0 {
-                            zero_byte_failures = 0;
-                        }
-                        if running.load(Ordering::Relaxed) {
-                            if let Ok(mut s) = stats_ref.lock() {
-                                s.connected = false;
-                                s.error = Some(message);
-                            }
-                        }
+                    break;
+                }
+                if running.load(Ordering::Relaxed) {
+                    if let Ok(mut s) = stats_ref.lock() {
+                        s.connected = false;
+                        s.encrypted = false;
+                        s.error = Some(format!(
+                            "El servidor cerró el stream con 0 bytes (intento {}/{})",
+                            zero_byte_failures, MAX_ZERO_BYTE_FAILURES
+                        ));
                     }
                 }
             }
-            Err(err) => {
-                if let Ok(mut s) = stats_ref.lock() {
-                    s.connected = false;
-                    s.error = Some(err);
+            Err(StreamSessionError::Other {
+                message,
+                received_bytes,
+            }) => {
+                if received_bytes > 0 {
+                    zero_byte_failures = 0;
+                }
+                if running.load(Ordering::Relaxed) {
+                    if let Ok(mut s) = stats_ref.lock() {
+                        s.connected = false;
+                        s.encrypted = false;
+                        s.error = Some(message);
+                    }
                 }
             }
         }
@@ -453,8 +605,8 @@ fn run_stream_loop_with_delay(
     }
 }
 
-fn decode_tcp_h264_session(
-    tcp: &mut TcpStream,
+fn decode_tcp_h264_session<R: Read>(
+    tcp: &mut R,
     decoder_threads: u32,
     running: &AtomicBool,
     latest_frame: &Arc<Mutex<Option<Arc<Vec<u8>>>>>,

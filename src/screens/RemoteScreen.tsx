@@ -448,6 +448,9 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
             </div>
 
             <div className="inline-flex items-center gap-2 rounded-lg bg-molex-bg/90 px-2.5 py-1.5 font-mono text-[11px] text-molex-light">
+              {stats?.encrypted && (
+                <span className="text-emerald-300 font-semibold">TLS 1.3</span>
+              )}
               <span className="text-emerald-400">{displayFps.toFixed(0)} FPS</span>
               {displayW > 0 && (
                 <span className="text-molex-muted">

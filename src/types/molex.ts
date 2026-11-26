@@ -80,6 +80,7 @@ export interface WakeResult {
 export interface StreamStats {
   active: boolean;
   connected: boolean;
+  encrypted?: boolean;
   host: string;
   port: number;
   width: number;
