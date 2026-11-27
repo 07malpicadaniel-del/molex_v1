@@ -1,27 +1,30 @@
 mod storage;
 mod video_decoder;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use molex_core::{
-    get_tailscale_status_async, resolve_connection_candidates, send_magic_packet,
-    toggle_tailscale_async, wake_and_wait_async, CommandResult, ConnectionCandidate,
-    DesktopMetrics, DeviceProfile, MolexInputClient, MolexVideoClient, MonitorInfo,
-    TailscaleStatus, WakeProgress, WakeResult,
+    get_tailscale_status_async, race_fastest_candidate, resolve_connection_candidates,
+    send_initial_wol_async, send_magic_packet, toggle_tailscale_async, wait_for_wake_async,
+    CommandResult, ConnectionCandidate, DesktopMetrics, DeviceProfile, MolexInputClient,
+    MolexVideoClient, MonitorInfo, TailscaleStatus, WakeProgress,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::storage::{DesktopSettings, PersistedStore};
+use crate::storage::{normalize_stream_quality, DesktopSettings, PersistedStore};
 use crate::video_decoder::{StreamStats, VideoEndpointInfo, VideoPipeline};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionSummary {
     pub device: DeviceProfile,
     pub host_used: String,
+    pub via_tailscale: bool,
+    pub route_rtt_ms: Option<u32>,
     pub ssh_connected: bool,
     pub ssh_error: Option<String>,
     pub monitors: Vec<MonitorInfo>,
@@ -33,35 +36,45 @@ pub struct AppState {
     pub store: StdMutex<PersistedStore>,
     pub active_device: StdMutex<Option<DeviceProfile>>,
     pub active_host: StdMutex<Option<String>>,
-    pub input_client: StdMutex<Option<Arc<MolexInputClient>>>,
+    pub active_wakes: Arc<StdMutex<HashSet<String>>>,
+    pub input_client: Arc<StdMutex<Option<Arc<MolexInputClient>>>>,
     pub ssh_client: AsyncMutex<Option<Arc<MolexVideoClient>>>,
     pub video_pipeline: Arc<VideoPipeline>,
 }
 
-async fn probe_host_reachable(host: &str, ssh_port: u16, video_port: u16) -> bool {
-    let ssh_addr = format!("{}:{}", host, ssh_port);
-    let vid_addr = format!("{}:{}", host, video_port);
-    let (ssh_res, vid_res) = tokio::join!(
-        tokio::time::timeout(Duration::from_millis(1400), TcpStream::connect(&ssh_addr)),
-        tokio::time::timeout(Duration::from_millis(1400), TcpStream::connect(&vid_addr))
-    );
-    matches!(ssh_res, Ok(Ok(_))) || matches!(vid_res, Ok(Ok(_)))
-}
-
-async fn pick_reachable_candidate(
+async fn pick_fastest_candidate(
     candidates: &[ConnectionCandidate],
     ssh_port: u16,
     video_port: u16,
-) -> ConnectionCandidate {
-    if candidates.len() <= 1 {
-        return candidates[0].clone();
+) -> (ConnectionCandidate, Option<u32>) {
+    if candidates.is_empty() {
+        return (
+            ConnectionCandidate {
+                host: String::new(),
+                via_tailscale: false,
+            },
+            None,
+        );
     }
-    for cand in candidates {
-        if probe_host_reachable(&cand.host, ssh_port, video_port).await {
-            return cand.clone();
-        }
+    if let Some(winner) =
+        race_fastest_candidate(candidates, video_port, ssh_port, Duration::from_millis(400)).await
+    {
+        return (
+            winner.candidate,
+            if winner.rtt_ms > 0 {
+                Some(winner.rtt_ms)
+            } else {
+                None
+            },
+        );
     }
-    candidates[0].clone()
+    // Fallback al candidato LAN primero si existe, o al primero disponible
+    let fallback = candidates
+        .iter()
+        .find(|c| !c.via_tailscale)
+        .unwrap_or(&candidates[0])
+        .clone();
+    (fallback, None)
 }
 
 #[tauri::command]
@@ -124,24 +137,54 @@ async fn send_wol(mac: String, broadcast_ip: Option<String>) -> Result<(), Strin
         .map_err(|e| e.to_string())
 }
 
+/// Envía inmediatamente el Magic Packet WoL (o vía relay SSH) y despacha el sondeo de arranque
+/// en segundo plano emitiendo eventos `"wol-progress"`, evitando así el "Request timeout" de WebKitGTK
+/// cuando una llamada IPC bloquea durante 60+ segundos.
 #[tauri::command]
 async fn wake_and_wait_device(
     app: AppHandle,
+    state: State<'_, AppState>,
     profile: DeviceProfile,
-) -> Result<WakeResult, String> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WakeProgress>();
+) -> Result<(), String> {
+    let (clean, sent_msg, used_relay) = send_initial_wol_async(&profile)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let device_key = if clean.id.is_empty() {
+        clean.preferred_host()
+    } else {
+        clean.id.clone()
+    };
+
+    {
+        let mut active = state.active_wakes.lock().map_err(|e| e.to_string())?;
+        if active.contains(&device_key) {
+            return Ok(());
+        }
+        active.insert(device_key.clone());
+    }
+
+    let active_wakes = state.active_wakes.clone();
     let app_clone = app.clone();
-    let forwarder = tokio::spawn(async move {
-        while let Some(progress) = rx.recv().await {
-            let _ = app_clone.emit("wol-progress", &progress);
+
+    tokio::spawn(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WakeProgress>();
+        let app_for_events = app_clone.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(progress) = rx.recv().await {
+                let _ = app_for_events.emit("wol-progress", &progress);
+            }
+        });
+
+        let _ = wait_for_wake_async(clean, sent_msg, used_relay, Some(tx)).await;
+        let _ = forwarder.await;
+
+        if let Ok(mut active) = active_wakes.lock() {
+            active.remove(&device_key);
         }
     });
 
-    let res = wake_and_wait_async(profile, Some(tx))
-        .await
-        .map_err(|e| e.to_string());
-    let _ = forwarder.await;
-    res
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,7 +202,8 @@ async fn detect_remote_mac(profile: DeviceProfile) -> Result<String, String> {
         return Err("Debes proporcionar una IP LAN o IP Tailscale".to_string());
     }
 
-    let selected = pick_reachable_candidate(&candidates, clean.ssh_port, clean.video_port).await;
+    let (selected, _) =
+        pick_fastest_candidate(&candidates, clean.ssh_port, clean.video_port).await;
     let mut target_profile = clean.clone();
     target_profile.host = selected.host.clone();
 
@@ -197,22 +241,31 @@ async fn connect_device(
         return Err("Debes proporcionar una IP LAN o IP Tailscale".to_string());
     }
 
-    let selected = pick_reachable_candidate(&candidates, clean.ssh_port, clean.video_port).await;
+    // Sondeo TCP paralelo (400 ms en puerto de video 9091): elige LAN directa si ambos están en la misma red
+    let (selected, route_rtt_ms) =
+        pick_fastest_candidate(&candidates, clean.ssh_port, clean.video_port).await;
     let mut host = selected.host.clone();
+    let mut via_tailscale = selected.via_tailscale;
 
-    let decoder_threads = state
+    let (decoder_threads, stream_quality) = state
         .store
         .lock()
-        .map(|s| s.get_settings().decoder_threads)
-        .unwrap_or(4);
+        .map(|s| {
+            let cfg = s.get_settings();
+            (cfg.decoder_threads, cfg.stream_quality)
+        })
+        .unwrap_or_else(|_| (4, "balanced".to_string()));
 
-    // Cerrar sesión previa
+    // Cerrar sesión previa liberando primero todos los modificadores en el host previo
+    if let Some(prev_input) = state.input_client.lock().ok().and_then(|mut g| g.take()) {
+        prev_input.send_release_all();
+    }
     if let Some(prev_ssh) = state.ssh_client.lock().await.take() {
         prev_ssh.disconnect_async().await;
     }
     state.video_pipeline.stop_stream();
 
-    // Conectar SSH (priorizando el host elegido y haciendo fallback automático al secundario si falla)
+    // Conectar SSH (priorizando la ruta ganadora y haciendo fallback automático al secundario si falla)
     let mut connect_profile = clean.clone();
     connect_profile.host = host.clone();
     let mut ssh = MolexVideoClient::from_device(connect_profile);
@@ -236,6 +289,7 @@ async fn connect_device(
                 let fb_ssh = MolexVideoClient::from_device(fb_profile);
                 if fb_ssh.connect_async().await.is_ok() {
                     host = fallback.host.clone();
+                    via_tailscale = fallback.via_tailscale;
                     ssh = fb_ssh;
                     ssh_connected = true;
                     cwd = ssh.current_dir_async().await;
@@ -251,9 +305,13 @@ async fn connect_device(
         }
     }
 
-    // Cliente UDP de input (puerto 9090 o configurado) sobre el host resuelto
+    // Cliente UDP de input (puerto 9090): se crea UNA sola vez por sesión y se comparte con el puente WebSocket
     let input = MolexInputClient::new_with_port(host.clone(), clean.input_port)
         .map_err(|e| e.to_string())?;
+    // Asegurar teclado virtual limpio en el host y enviar el perfil de calidad preferido antes de abrir video
+    input.send_release_all();
+    input.send_set_quality(&stream_quality);
+
     if let Ok(mut guard) = state.input_client.lock() {
         *guard = Some(input);
     }
@@ -266,7 +324,10 @@ async fn connect_device(
     let ssh_for_mac = ssh.clone();
     *state.ssh_client.lock().await = Some(ssh);
 
-    // Iniciar pipeline de decodificación H.264 sobre TCP (puerto 9091 o configurado)
+    // Breve margen para que el daemon procese SET_QUALITY antes de conectar el stream TLS 1.3
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Iniciar pipeline de decodificación H.264 sobre TLS 1.3 / TCP (puerto 9091)
     state
         .video_pipeline
         .start_stream(host.clone(), clean.video_port, decoder_threads);
@@ -322,6 +383,8 @@ async fn connect_device(
     Ok(ConnectionSummary {
         device: clean,
         host_used: host,
+        via_tailscale,
+        route_rtt_ms,
         ssh_connected,
         ssh_error,
         monitors,
@@ -332,10 +395,15 @@ async fn connect_device(
 
 #[tauri::command]
 async fn disconnect_device(state: State<'_, AppState>) -> Result<(), String> {
-    state.video_pipeline.stop_stream();
-    if let Ok(mut guard) = state.input_client.lock() {
-        *guard = None;
+    // Liberar explícitamente Super/Shift/Ctrl/Alt y botones ANTES de destruir el socket de input
+    let prev_input = state.input_client.lock().ok().and_then(|mut g| g.take());
+    if let Some(client) = prev_input {
+        let _ = tokio::task::spawn_blocking(move || {
+            client.send_release_all();
+        })
+        .await;
     }
+    state.video_pipeline.stop_stream();
     if let Ok(mut guard) = state.active_device.lock() {
         *guard = None;
     }
@@ -382,6 +450,39 @@ async fn switch_monitor(state: State<'_, AppState>, monitor_name: String) -> Res
             .start_stream(host, dev.video_port, threads);
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn set_stream_quality(
+    state: State<'_, AppState>,
+    quality: String,
+) -> Result<String, String> {
+    let normalized = normalize_stream_quality(&quality);
+
+    let threads = {
+        let mut store = state.store.lock().map_err(|e| e.to_string())?;
+        let mut settings = store.get_settings();
+        settings.stream_quality = normalized.clone();
+        let saved = store.save_settings(settings)?;
+        saved.decoder_threads
+    };
+
+    let input_opt = state.input_client.lock().ok().and_then(|g| g.clone());
+    if let Some(input) = input_opt {
+        input.send_set_quality(&normalized);
+    }
+
+    let device_opt = state.active_device.lock().ok().and_then(|g| g.clone());
+    let host_opt = state.active_host.lock().ok().and_then(|g| g.clone());
+    if let Some(dev) = device_opt {
+        let host = host_opt.unwrap_or_else(|| dev.preferred_host());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        state
+            .video_pipeline
+            .start_stream(host, dev.video_port, threads);
+    }
+
+    Ok(normalized)
 }
 
 #[tauri::command]
@@ -534,17 +635,49 @@ async fn input_key_combo(state: State<'_, AppState>, keycodes: Vec<u16>) -> Resu
     Ok(())
 }
 
+#[tauri::command]
+fn input_release_all(state: State<'_, AppState>) {
+    if let Ok(guard) = state.input_client.lock() {
+        if let Some(ref client) = *guard {
+            client.send_release_all();
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            // Si el usuario cierra o pierde el foco de Molex con atajos de Niri (p. ej. Super+Shift+Q / Super+1),
+            // liberar modificadores en el host para evitar que queden pegados en el compositor remoto.
+            match event {
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                    if let Some(st) = window.try_state::<AppState>() {
+                        if let Some(client) = st.input_client.lock().ok().and_then(|g| g.clone()) {
+                            client.send_release_all();
+                        }
+                    }
+                }
+                tauri::WindowEvent::Focused(false) => {
+                    if let Some(st) = window.try_state::<AppState>() {
+                        if let Some(client) = st.input_client.lock().ok().and_then(|g| g.clone()) {
+                            std::thread::spawn(move || client.send_release_all());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        })
         .setup(|app| {
-            let video_pipeline = VideoPipeline::start_server();
+            let input_client = Arc::new(StdMutex::new(None));
+            let video_pipeline = VideoPipeline::start_server(input_client.clone());
             let store = PersistedStore::load_default();
             app.manage(AppState {
                 store: StdMutex::new(store),
                 active_device: StdMutex::new(None),
                 active_host: StdMutex::new(None),
-                input_client: StdMutex::new(None),
+                active_wakes: Arc::new(StdMutex::new(HashSet::new())),
+                input_client,
                 ssh_client: AsyncMutex::new(None),
                 video_pipeline,
             });
@@ -565,6 +698,7 @@ pub fn run() {
             disconnect_device,
             get_monitors,
             switch_monitor,
+            set_stream_quality,
             restart_video_stream,
             get_video_endpoint,
             get_stream_stats,
@@ -579,6 +713,7 @@ pub fn run() {
             input_wheel,
             input_key,
             input_key_combo,
+            input_release_all,
         ])
         .run(tauri::generate_context!())
         .expect("Error ejecutando la aplicación Tauri Molex");

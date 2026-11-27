@@ -1,8 +1,10 @@
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::process::Command as StdCommand;
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinSet;
 
 use crate::models::{DeviceProfile, MolexError, WakeProgress, WakeResult, WakeStage};
 use crate::ssh_video::{get_rt, MolexVideoClient};
@@ -45,37 +47,177 @@ pub fn build_magic_packet(mac: [u8; 6]) -> [u8; 102] {
     packet
 }
 
-/// Envía el Magic Packet Wake-on-LAN por UDP al puerto `9` usando broadcast.
-pub fn send_magic_packet(mac: &str, broadcast_ip: &str) -> Result<(), MolexError> {
-    let mac_bytes = parse_mac_address(mac)?;
-    let packet = build_magic_packet(mac_bytes);
-
-    let target_ip = {
-        let t = broadcast_ip.trim();
-        if t.is_empty() {
-            "255.255.255.255"
-        } else {
-            t
-        }
-    };
-    let target = format!("{}:9", target_ip);
-
-    let socket = UdpSocket::bind("0.0.0.0:0")
-        .map_err(|e| MolexError::Generic(format!("Error creando socket UDP WoL: {}", e)))?;
-    socket
-        .set_broadcast(true)
-        .map_err(|e| MolexError::Generic(format!("Error activando SO_BROADCAST: {}", e)))?;
-
-    socket
-        .send_to(&packet, &target)
-        .map_err(|e| MolexError::Generic(format!("Error enviando Magic Packet a {}: {}", target, e)))?;
-
-    Ok(())
-}
-
 /// Comprueba si una IPv4 pertenece al rango CGNAT de Tailscale (`100.64.0.0/10`).
 pub fn is_tailscale_cgnat_ip(ip: Ipv4Addr) -> bool {
     (u32::from(ip) & 0xFFC0_0000) == 0x6440_0000
+}
+
+fn is_private_lan_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private() && !is_tailscale_cgnat_ip(ip)
+}
+
+fn derive_slash24_broadcast(ip: Ipv4Addr) -> Ipv4Addr {
+    let [a, b, c, _] = ip.octets();
+    Ipv4Addr::new(a, b, c, 255)
+}
+
+/// Parsea `ip -4 -o addr show scope global` para descubrir pares `(ip_local, broadcast_subred)`
+/// de interfaces LAN reales (excluyendo Tailscale, Docker y puentes virtuales).
+pub fn parse_ip_addr_broadcasts(raw: &str) -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let iface = parts[1];
+        if iface == "lo"
+            || iface.starts_with("tailscale")
+            || iface.starts_with("docker")
+            || iface.starts_with("br-")
+            || iface.starts_with("veth")
+            || iface.starts_with("virbr")
+            || iface.starts_with("wg")
+        {
+            continue;
+        }
+        let Some(inet_pos) = parts.iter().position(|&p| p == "inet") else {
+            continue;
+        };
+        let Some(cidr) = parts.get(inet_pos + 1) else {
+            continue;
+        };
+        let Some((ip_str, prefix_str)) = cidr.split_once('/') else {
+            continue;
+        };
+        let Ok(local_ip) = ip_str.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if !is_private_lan_ipv4(local_ip) {
+            continue;
+        }
+        let bcast = parts
+            .iter()
+            .position(|&p| p == "brd")
+            .and_then(|idx| parts.get(idx + 1))
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            .unwrap_or_else(|| {
+                let prefix: u32 = prefix_str.parse().unwrap_or(24).min(32);
+                if prefix == 0 {
+                    Ipv4Addr::BROADCAST
+                } else {
+                    let mask = !0u32 << (32 - prefix);
+                    Ipv4Addr::from(u32::from(local_ip) | !mask)
+                }
+            });
+
+        if !out.iter().any(|&(ip, brd)| ip == local_ip && brd == bcast) {
+            out.push((local_ip, bcast));
+        }
+    }
+    out
+}
+
+fn discover_local_lan_targets(
+    configured_broadcast: &str,
+    target_lan_host: Option<&str>,
+) -> Vec<(Option<Ipv4Addr>, Ipv4Addr)> {
+    let mut targets: Vec<(Option<Ipv4Addr>, Ipv4Addr)> = Vec::new();
+    let mut push_unique = |bind_ip: Option<Ipv4Addr>, bcast: Ipv4Addr| {
+        if !targets.iter().any(|&(b, dst)| b == bind_ip && dst == bcast) {
+            targets.push((bind_ip, bcast));
+        }
+    };
+
+    // 1. Interfaces LAN físicas/Wi-Fi locales (evitando que Linux envíe por tailscale0 o docker0)
+    if let Ok(output) = StdCommand::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for (local_ip, brd) in parse_ip_addr_broadcasts(&text) {
+                push_unique(Some(local_ip), brd);
+                push_unique(Some(local_ip), Ipv4Addr::BROADCAST);
+            }
+        }
+    }
+
+    // 2. Broadcast /24 derivado de la IP LAN del equipo destino
+    if let Some(host_str) = target_lan_host {
+        if let Ok(dest_ip) = host_str.trim().parse::<Ipv4Addr>() {
+            if is_private_lan_ipv4(dest_ip) {
+                let subnet_bcast = derive_slash24_broadcast(dest_ip);
+                let bound_src = UdpSocket::bind("0.0.0.0:0")
+                    .ok()
+                    .and_then(|s| s.connect((dest_ip, 9)).ok().and_then(|_| s.local_addr().ok()))
+                    .and_then(|a| match a.ip() {
+                        IpAddr::V4(v4) if is_private_lan_ipv4(v4) => Some(v4),
+                        _ => None,
+                    });
+                push_unique(bound_src, subnet_bcast);
+            }
+        }
+    }
+
+    // 3. Broadcast configurado explícitamente por el usuario + fallback 255.255.255.255
+    let cfg = configured_broadcast.trim();
+    if let Ok(cfg_ip) = cfg.parse::<Ipv4Addr>() {
+        push_unique(None, cfg_ip);
+    }
+    push_unique(None, Ipv4Addr::BROADCAST);
+
+    targets
+}
+
+/// Envía el Magic Packet Wake-on-LAN por UDP al puerto `9` (y `7`) usando broadcast.
+pub fn send_magic_packet(mac: &str, broadcast_ip: &str) -> Result<(), MolexError> {
+    send_magic_packet_multi(mac, broadcast_ip, None)
+}
+
+/// Envía una ráfaga de 3 tramas Magic Packet sobre los puertos `9` y `7` a través de
+/// todas las interfaces LAN locales válidas y el broadcast configurado para evitar pérdidas en Wi-Fi 2.4 GHz.
+pub fn send_magic_packet_multi(
+    mac: &str,
+    broadcast_ip: &str,
+    target_lan_host: Option<&str>,
+) -> Result<(), MolexError> {
+    let mac_bytes = parse_mac_address(mac)?;
+    let packet = build_magic_packet(mac_bytes);
+    let targets = discover_local_lan_targets(broadcast_ip, target_lan_host);
+
+    let mut sent_any = false;
+    let mut last_err: Option<String> = None;
+
+    for burst in 0..3 {
+        for &(bind_ip, bcast_ip) in &targets {
+            let bind_addr = SocketAddr::from((bind_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), 0));
+            let Ok(socket) = UdpSocket::bind(bind_addr) else {
+                continue;
+            };
+            if socket.set_broadcast(true).is_err() {
+                continue;
+            }
+            for port in [9u16, 7u16] {
+                match socket.send_to(&packet, SocketAddr::from((bcast_ip, port))) {
+                    Ok(_) => sent_any = true,
+                    Err(e) => last_err = Some(format!("{}:{}: {}", bcast_ip, port, e)),
+                }
+            }
+        }
+        if burst < 2 {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    if !sent_any {
+        return Err(MolexError::Generic(format!(
+            "Error enviando Magic Packet WoL: {}",
+            last_err.unwrap_or_else(|| "Sin interfaz de red disponible".into())
+        )));
+    }
+
+    Ok(())
 }
 
 /// Estima si el cliente actual está fuera de la LAN local del equipo destino.
@@ -100,8 +242,6 @@ pub fn is_outside_local_lan(profile: &DeviceProfile) -> bool {
         }
     }
 
-    // Si el host primario es una IP Tailscale o no pudimos verificar la misma subred LAN,
-    // cuando hay `wol_relay_host` asumimos ruta externa para garantizar entrega L2.
     target.starts_with("100.")
 }
 
@@ -217,15 +357,25 @@ fn emit_progress(tx: &Option<UnboundedSender<WakeProgress>>, progress: WakeProgr
     }
 }
 
-/// Envía el Magic Packet y realiza sondeo cada 2s sobre Tailscale y los puertos `video_port` (9091) / `ssh_port` (22).
-pub async fn wake_and_wait_async(
-    profile: DeviceProfile,
-    progress_tx: Option<UnboundedSender<WakeProgress>>,
-) -> Result<WakeResult, MolexError> {
+/// Valida MAC/host y envía la ráfaga inicial Magic Packet (local multi-interfaz o vía relay SSH).
+/// Devuelve el perfil saneado, el mensaje inicial y si se usó relay inmediatamente.
+pub async fn send_initial_wol_async(
+    profile: &DeviceProfile,
+) -> Result<(DeviceProfile, String, bool), MolexError> {
     let clean = profile.sanitized();
     let mac = clean.mac_address.as_deref().ok_or_else(|| {
-        MolexError::Generic("El dispositivo no tiene dirección MAC configurada para Wake-on-LAN".into())
+        MolexError::Generic(
+            "El dispositivo no tiene dirección MAC configurada para Wake-on-LAN".into(),
+        )
     })?;
+    // Validar sintaxis MAC antes de despachar
+    let _ = parse_mac_address(mac)?;
+
+    if clean.candidate_hosts().is_empty() {
+        return Err(MolexError::Generic(
+            "El dispositivo no tiene host ni tailscale_ip configurado".into(),
+        ));
+    }
 
     let broadcast_ip = clean.effective_broadcast_ip().to_string();
     let relay_host = clean.wol_relay_host.clone();
@@ -236,22 +386,45 @@ pub async fn wake_and_wait_async(
             send_magic_packet_via_relay_async(&clean, relay, mac, &broadcast_ip).await?;
             format!("Enviando Magic Packet WoL vía relay {}...", relay)
         } else {
-            send_magic_packet(mac, &broadcast_ip)?;
-            "Enviando Magic Packet WoL...".to_string()
+            let mac_owned = mac.to_string();
+            let bcast_owned = broadcast_ip.clone();
+            let host_owned = clean.host.clone();
+            tokio::task::spawn_blocking(move || {
+                send_magic_packet_multi(&mac_owned, &bcast_owned, Some(&host_owned))
+            })
+            .await
+            .map_err(|e| MolexError::Generic(e.to_string()))??;
+            "Enviando Magic Packet WoL (LAN + broadcast)...".to_string()
         }
     } else {
-        send_magic_packet(mac, &broadcast_ip)?;
-        "Enviando Magic Packet WoL...".to_string()
+        let mac_owned = mac.to_string();
+        let bcast_owned = broadcast_ip.clone();
+        let host_owned = clean.host.clone();
+        tokio::task::spawn_blocking(move || {
+            send_magic_packet_multi(&mac_owned, &bcast_owned, Some(&host_owned))
+        })
+        .await
+        .map_err(|e| MolexError::Generic(e.to_string()))??;
+        "Enviando Magic Packet WoL (LAN + broadcast)...".to_string()
     };
 
-    let started = Instant::now();
-    let max_attempts: u32 = 30; // 60 segundos (cada 2s)
+    Ok((clean, sent_msg, use_relay_immediately))
+}
+
+/// Espera en paralelo (cada 2 s reales, máximo 60 s) a que el equipo despierte en LAN o Tailscale.
+pub async fn wait_for_wake_async(
+    clean: DeviceProfile,
+    sent_msg: String,
+    use_relay_immediately: bool,
+    progress_tx: Option<UnboundedSender<WakeProgress>>,
+) -> Result<WakeResult, MolexError> {
+    let mac = clean.mac_address.clone().unwrap_or_default();
+    let broadcast_ip = clean.effective_broadcast_ip().to_string();
+    let relay_host = clean.wol_relay_host.clone();
     let candidates = clean.candidate_hosts();
-    if candidates.is_empty() {
-        return Err(MolexError::Generic(
-            "El dispositivo no tiene host ni tailscale_ip configurado".into(),
-        ));
-    }
+
+    let started = Instant::now();
+    let max_attempts: u32 = 30; // 60 segundos exactos (ciclo regulado de 2 s)
 
     emit_progress(
         &progress_tx,
@@ -271,21 +444,40 @@ pub async fn wake_and_wait_async(
     let mut ssh_only_grace_polls: u32 = 0;
 
     for attempt in 1..=max_attempts {
-        // En intento 2/3 reintentamos broadcast local o fallback a relay SSH si está configurado.
+        let tick_start = Instant::now();
+
+        // Reintentos automáticos del Magic Packet en los primeros segundos para compensar pérdida UDP/Wi-Fi
         if attempt == 2 {
             if let Some(ref relay) = relay_host {
                 if !use_relay_immediately {
-                    let _ = send_magic_packet_via_relay_async(&clean, relay, mac, &broadcast_ip).await;
+                    let _ =
+                        send_magic_packet_via_relay_async(&clean, relay, &mac, &broadcast_ip).await;
                 }
             }
-        } else if attempt == 3 {
-            let _ = send_magic_packet(mac, &broadcast_ip);
+            let mac_c = mac.clone();
+            let bcast_c = broadcast_ip.clone();
+            let host_c = clean.host.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = send_magic_packet_multi(&mac_c, &bcast_c, Some(&host_c));
+            })
+            .await;
+        } else if attempt == 4 {
+            let mac_c = mac.clone();
+            let bcast_c = broadcast_ip.clone();
+            let host_c = clean.host.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = send_magic_packet_multi(&mac_c, &bcast_c, Some(&host_c));
+            })
+            .await;
         }
 
+        // Consultar Tailscale (timeout acotado 1.2s) sin bloquear el ciclo
         let mut tailscale_online = false;
         let mut ts_resolved_ip: Option<String> = None;
 
-        if let Ok(ts_status) = get_tailscale_status_async().await {
+        if let Ok(Ok(ts_status)) =
+            tokio::time::timeout(Duration::from_millis(1200), get_tailscale_status_async()).await
+        {
             if ts_status.is_running {
                 for peer in &ts_status.peers {
                     let matches_ip = clean
@@ -306,15 +498,17 @@ pub async fn wake_and_wait_async(
             }
         }
 
-        // Lista dinámica de hosts a sondear (priorizando Tailscale si el peer está online)
-        let mut probe_hosts = Vec::new();
+        // Sondeo concurrente de todos los hosts candidatos (priorizando LAN si ambos responden)
+        let mut probe_hosts: Vec<String> = Vec::new();
+        for c in &candidates {
+            if !c.starts_with("100.") && !probe_hosts.iter().any(|h| h == c) {
+                probe_hosts.push(c.clone());
+            }
+        }
         if tailscale_online {
             if let Some(ref ts_ip) = ts_resolved_ip {
-                probe_hosts.push(ts_ip.clone());
-            }
-            if let Some(ref cfg_ts) = clean.tailscale_ip {
-                if !probe_hosts.iter().any(|h| h == cfg_ts) {
-                    probe_hosts.push(cfg_ts.clone());
+                if !probe_hosts.iter().any(|h| h == ts_ip) {
+                    probe_hosts.push(ts_ip.clone());
                 }
             }
         }
@@ -324,24 +518,33 @@ pub async fn wake_and_wait_async(
             }
         }
 
-        let mut ready_video_host: Option<String> = None;
-        let mut ready_ssh_host: Option<String> = None;
-
-        for host in &probe_hosts {
-            let (vid_ok, ssh_ok) = tokio::join!(
-                probe_tcp_port(host, clean.video_port, 1200),
-                probe_tcp_port(host, clean.ssh_port, 1200)
-            );
-            if vid_ok && ready_video_host.is_none() {
-                ready_video_host = Some(host.clone());
-            }
-            if ssh_ok && ready_ssh_host.is_none() {
-                ready_ssh_host = Some(host.clone());
-            }
+        let mut probes = JoinSet::new();
+        for (idx, host) in probe_hosts.iter().cloned().enumerate() {
+            let vport = clean.video_port;
+            let sport = clean.ssh_port;
+            probes.spawn(async move {
+                let (vid_ok, ssh_ok) = tokio::join!(
+                    probe_tcp_port(&host, vport, 800),
+                    probe_tcp_port(&host, sport, 800)
+                );
+                (idx, host, vid_ok, ssh_ok)
+            });
         }
 
+        let mut results: Vec<(usize, String, bool, bool)> = Vec::with_capacity(probe_hosts.len());
+        while let Some(joined) = probes.join_next().await {
+            if let Ok(item) = joined {
+                results.push(item);
+            }
+        }
+        // Orden determinista: LAN primero (índice más bajo), luego Tailscale
+        results.sort_by_key(|r| r.0);
+
+        let ready_video_host = results.iter().find(|r| r.2).map(|r| r.1.clone());
+        let ready_ssh_host = results.iter().find(|r| r.3).map(|r| r.1.clone());
+
         if let Some(resolved) = ready_video_host {
-            let via_tailscale = resolved.starts_with("100.") || tailscale_online;
+            let via_tailscale = resolved.starts_with("100.");
             let ssh_ready = ready_ssh_host.is_some();
             emit_progress(
                 &progress_tx,
@@ -369,9 +572,8 @@ pub async fn wake_and_wait_async(
 
         if let Some(ref ssh_host) = ready_ssh_host {
             ssh_only_grace_polls += 1;
-            // SSH ya respondió; damos hasta 4 ciclos (8s) para que la sesión Wayland arranque molex_daemon en 9091.
             if ssh_only_grace_polls >= 4 || attempt == max_attempts {
-                let via_tailscale = ssh_host.starts_with("100.") || tailscale_online;
+                let via_tailscale = ssh_host.starts_with("100.");
                 emit_progress(
                     &progress_tx,
                     WakeProgress {
@@ -413,45 +615,60 @@ pub async fn wake_and_wait_async(
                     ),
                 },
             );
-        } else if tailscale_online {
-            emit_progress(
-                &progress_tx,
-                WakeProgress {
-                    device_id: clean.id.clone(),
-                    stage: WakeStage::VpnOnlineWaitingDaemon,
-                    attempt,
-                    max_attempts,
-                    tailscale_online: true,
-                    ssh_ready: false,
-                    video_ready: false,
-                    resolved_host: ts_resolved_ip.clone(),
-                    message: "Nodo activo en Tailscale, esperando servicios SSH/Video...".into(),
-                },
-            );
-        } else {
-            emit_progress(
-                &progress_tx,
-                WakeProgress {
-                    device_id: clean.id.clone(),
-                    stage: WakeStage::WaitingForNetwork,
-                    attempt,
-                    max_attempts,
-                    tailscale_online: false,
-                    ssh_ready: false,
-                    video_ready: false,
-                    resolved_host: None,
-                    message: format!(
-                        "Esperando arranque del sistema y red Tailscale... ({}/{})",
-                        attempt, max_attempts
-                    ),
-                },
-            );
+        } else if attempt < max_attempts {
+            if tailscale_online {
+                emit_progress(
+                    &progress_tx,
+                    WakeProgress {
+                        device_id: clean.id.clone(),
+                        stage: WakeStage::VpnOnlineWaitingDaemon,
+                        attempt,
+                        max_attempts,
+                        tailscale_online: true,
+                        ssh_ready: false,
+                        video_ready: false,
+                        resolved_host: ts_resolved_ip.clone(),
+                        message: format!(
+                            "Nodo activo en Tailscale, esperando servicios SSH/Video... ({}/{})",
+                            attempt, max_attempts
+                        ),
+                    },
+                );
+            } else {
+                emit_progress(
+                    &progress_tx,
+                    WakeProgress {
+                        device_id: clean.id.clone(),
+                        stage: WakeStage::WaitingForNetwork,
+                        attempt,
+                        max_attempts,
+                        tailscale_online: false,
+                        ssh_ready: false,
+                        video_ready: false,
+                        resolved_host: None,
+                        message: format!(
+                            "Esperando arranque del sistema y red... ({}/{})",
+                            attempt, max_attempts
+                        ),
+                    },
+                );
+            }
         }
 
         if attempt < max_attempts {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // Regular a 2.0 s reales por intento para que 30 intentos jamás superen ~60 s
+            let elapsed = tick_start.elapsed();
+            if elapsed < Duration::from_secs(2) {
+                tokio::time::sleep(Duration::from_secs(2) - elapsed).await;
+            }
         }
     }
+
+    let elapsed_secs = started.elapsed().as_secs();
+    let timeout_msg = format!(
+        "Sin respuesta tras {}s. Verifica que el cable Ethernet tenga enlace activo, WoL (ethtool g / ErP Disabled) y la MAC correcta.",
+        elapsed_secs
+    );
 
     emit_progress(
         &progress_tx,
@@ -464,15 +681,23 @@ pub async fn wake_and_wait_async(
             ssh_ready: false,
             video_ready: false,
             resolved_host: None,
-            message: "Tiempo de espera agotado tras 60s sin respuesta del equipo".into(),
+            message: timeout_msg.clone(),
         },
     );
 
     Err(MolexError::Generic(format!(
-        "El equipo '{}' no respondió tras {} segundos después de enviar Wake-on-LAN",
-        clean.name,
-        max_attempts * 2
+        "El equipo '{}' no respondió tras {} segundos: {}",
+        clean.name, elapsed_secs, timeout_msg
     )))
+}
+
+/// Envía el Magic Packet y realiza sondeo concurrente cada 2s sobre LAN y Tailscale.
+pub async fn wake_and_wait_async(
+    profile: DeviceProfile,
+    progress_tx: Option<UnboundedSender<WakeProgress>>,
+) -> Result<WakeResult, MolexError> {
+    let (clean, sent_msg, use_relay_immediately) = send_initial_wol_async(&profile).await?;
+    wait_for_wake_async(clean, sent_msg, use_relay_immediately, progress_tx).await
 }
 
 pub fn wake_and_wait(profile: DeviceProfile) -> Result<WakeResult, MolexError> {
@@ -529,5 +754,24 @@ mod tests {
         assert!(build_relay_wol_command("AA:BB:CC:DD:EE:FF", "192.168.1.1; rm -rf /").is_err());
         assert!(is_tailscale_cgnat_ip("100.77.181.76".parse().unwrap()));
         assert!(!is_tailscale_cgnat_ip("192.168.100.172".parse().unwrap()));
+    }
+
+    #[test]
+    fn parses_local_lan_broadcasts_excluding_tailscale_and_docker() {
+        let sample = "\
+1: lo    inet 127.0.0.1/8 scope host lo
+3: wlp7s0    inet 192.168.100.46/24 brd 192.168.100.255 scope global dynamic noprefixroute wlp7s0
+4: tailscale0    inet 100.78.72.127/32 scope global tailscale0
+5: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0
+6: br-6fcb299fc115    inet 172.22.0.1/16 brd 172.22.255.255 scope global br-6fcb299fc115
+";
+        let found = parse_ip_addr_broadcasts(sample);
+        assert_eq!(
+            found,
+            vec![(
+                Ipv4Addr::new(192, 168, 100, 46),
+                Ipv4Addr::new(192, 168, 100, 255)
+            )]
+        );
     }
 }

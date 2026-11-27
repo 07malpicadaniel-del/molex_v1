@@ -1,6 +1,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,12 +12,12 @@ use tokio::process::Command;
 use tokio::sync::{watch, RwLock};
 use tokio_rustls::TlsAcceptor;
 
-use crate::monitor::DaemonConfig;
+use crate::monitor::{DaemonConfig, QualityPreset, StreamQuality};
 
 const FIRST_FRAME_WATCHDOG: Duration = Duration::from_secs(3);
 const TLS_PEEK_TIMEOUT: Duration = Duration::from_millis(250);
-const STREAM_CHUNK_SIZE: usize = 64 * 1024;
-const DEFAULT_NVENC_BITRATE_BPS: u64 = 10_000_000;
+// Bloques compactos de 32 KiB con flush inmediato y TCP_NODELAY para minimizar latencia sobre Wi-Fi 2.4 GHz
+const STREAM_CHUNK_SIZE: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriSelection {
@@ -147,19 +148,27 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
-fn configured_nvenc_bitrate_bps() -> u64 {
-    std::env::var("MOLEX_BITRATE")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&bps| bps >= 1_000_000)
-        .unwrap_or(DEFAULT_NVENC_BITRATE_BPS)
+fn effective_preset(quality: StreamQuality) -> QualityPreset {
+    let mut preset = quality.preset();
+    if let Ok(v) = std::env::var("MOLEX_BITRATE") {
+        if let Ok(bps) = v.trim().parse::<u64>() {
+            if bps >= 500_000 {
+                preset.bitrate_bps = bps;
+                preset.maxrate_bps = bps;
+                preset.bufsize_bps = (bps / 5).max(300_000);
+            }
+        }
+    }
+    preset
 }
 
 fn build_wl_screenrec_hw_args(
     monitor: &str,
     session_cfg: &DaemonConfig,
+    quality: StreamQuality,
     dri: Option<&DriSelection>,
 ) -> Vec<String> {
+    let preset = effective_preset(quality);
     let mut hw_args: Vec<String> = Vec::new();
     if session_cfg.experimental_vulkan {
         hw_args.push("--experimental-vulkan".to_string());
@@ -168,8 +177,8 @@ fn build_wl_screenrec_hw_args(
         hw_args.push(format!("--low-power={}", low_power));
     }
     if let Some(dri_sel) = dri {
-        let is_intel_render128 =
-            dri_sel.device_path.ends_with("/renderD128") && dri_sel.vendor.as_deref() == Some("0x8086");
+        let is_intel_render128 = dri_sel.device_path.ends_with("/renderD128")
+            && dri_sel.vendor.as_deref() == Some("0x8086");
         let is_known_gpu = matches!(
             dri_sel.vendor.as_deref(),
             Some("0x10de") | Some("0x8086") | Some("0x1002")
@@ -179,28 +188,34 @@ fn build_wl_screenrec_hw_args(
             hw_args.push(dri_sel.device_path.clone());
         }
     }
+    if let Some(res) = preset.wl_encode_resolution {
+        hw_args.push("--encode-resolution".to_string());
+        hw_args.push(res.to_string());
+    }
     hw_args.extend([
         "-o".to_string(),
         monitor.to_string(),
         "--codec".to_string(),
         session_cfg.codec.clone(),
+        "--bitrate".to_string(),
+        preset.wl_bitrate_arg.to_string(),
+        "--ffmpeg-encoder-options".to_string(),
+        "bf=0".to_string(),
         "--ffmpeg-muxer".to_string(),
         "h264".to_string(),
         "--gop-size".to_string(),
-        session_cfg.gop_size.to_string(),
+        preset.gop.to_string(),
         "--max-fps".to_string(),
-        session_cfg.fps.to_string(),
+        preset.fps.to_string(),
         "-f".to_string(),
         "/dev/stdout".to_string(),
     ]);
     hw_args
 }
 
-fn build_wf_recorder_nvenc_args(monitor: &str, session_cfg: &DaemonConfig) -> Vec<String> {
-    let bitrate = configured_nvenc_bitrate_bps();
-    let maxrate = (bitrate * 6) / 5;
-    let bufsize = (bitrate / 5).max(1_000_000);
-    vec![
+fn build_wf_recorder_nvenc_args(monitor: &str, quality: StreamQuality) -> Vec<String> {
+    let preset = effective_preset(quality);
+    let mut args = vec![
         "-y".to_string(),
         "-o".to_string(),
         monitor.to_string(),
@@ -211,9 +226,15 @@ fn build_wf_recorder_nvenc_args(monitor: &str, session_cfg: &DaemonConfig) -> Ve
         "-x".to_string(),
         "yuv420p".to_string(),
         "-r".to_string(),
-        session_cfg.fps.to_string(),
+        preset.fps.to_string(),
         "-b".to_string(),
         "0".to_string(),
+    ];
+    if let Some(filter) = preset.wf_scale_filter {
+        args.push("-F".to_string());
+        args.push(filter.to_string());
+    }
+    args.extend([
         "-p".to_string(),
         "preset=p1".to_string(),
         "-p".to_string(),
@@ -221,26 +242,30 @@ fn build_wf_recorder_nvenc_args(monitor: &str, session_cfg: &DaemonConfig) -> Ve
         "-p".to_string(),
         "zerolatency=1".to_string(),
         "-p".to_string(),
+        "bf=0".to_string(),
+        "-p".to_string(),
         "delay=0".to_string(),
         "-p".to_string(),
         "forced-idr=1".to_string(),
         "-p".to_string(),
-        format!("g={}", session_cfg.gop_size),
+        format!("g={}", preset.gop),
         "-p".to_string(),
         "rc=cbr".to_string(),
         "-p".to_string(),
-        format!("b={}", bitrate),
+        format!("b={}", preset.bitrate_bps),
         "-p".to_string(),
-        format!("maxrate={}", maxrate),
+        format!("maxrate={}", preset.maxrate_bps),
         "-p".to_string(),
-        format!("bufsize={}", bufsize),
+        format!("bufsize={}", preset.bufsize_bps),
         "-f".to_string(),
         "/dev/stdout".to_string(),
-    ]
+    ]);
+    args
 }
 
-fn build_wf_recorder_x264_args(monitor: &str, session_cfg: &DaemonConfig) -> Vec<String> {
-    vec![
+fn build_wf_recorder_x264_args(monitor: &str, quality: StreamQuality) -> Vec<String> {
+    let preset = effective_preset(quality);
+    let mut args = vec![
         "-y".to_string(),
         "-o".to_string(),
         monitor.to_string(),
@@ -251,18 +276,33 @@ fn build_wf_recorder_x264_args(monitor: &str, session_cfg: &DaemonConfig) -> Vec
         "-x".to_string(),
         "yuv420p".to_string(),
         "-r".to_string(),
-        session_cfg.fps.to_string(),
+        preset.fps.to_string(),
         "-b".to_string(),
         "0".to_string(),
+    ];
+    if let Some(filter) = preset.wf_scale_filter {
+        args.push("-F".to_string());
+        args.push(filter.to_string());
+    }
+    args.extend([
         "-p".to_string(),
         "preset=ultrafast".to_string(),
         "-p".to_string(),
         "tune=zerolatency".to_string(),
         "-p".to_string(),
-        format!("g={}", session_cfg.gop_size),
+        "bf=0".to_string(),
+        "-p".to_string(),
+        format!("g={}", preset.gop),
+        "-p".to_string(),
+        format!("crf={}", preset.x264_crf),
+        "-p".to_string(),
+        format!("maxrate={}", preset.maxrate_bps),
+        "-p".to_string(),
+        format!("bufsize={}", preset.bufsize_bps),
         "-f".to_string(),
         "/dev/stdout".to_string(),
-    ]
+    ]);
+    args
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -270,7 +310,7 @@ enum AttemptOutcome {
     StreamedOrClientClosed,
     EarlyZeroBytes,
     FirstFrameTimeout,
-    MonitorSwitched,
+    ReconfigRequested,
     SpawnFailed(String),
 }
 
@@ -318,10 +358,10 @@ where
         res = stdout.read(&mut buf) => Some(res),
         _ = tokio::time::sleep(first_frame_timeout) => None,
         Ok(_) = rx.changed() => {
-            println!("🔄 Cambio de monitor solicitado para {}; reiniciando captura", peer);
+            println!("🔄 Reconfiguración de monitor/calidad solicitada para {}; reiniciando captura", peer);
             let _ = child.kill().await;
             let _ = child.wait().await;
-            return AttemptOutcome::MonitorSwitched;
+            return AttemptOutcome::ReconfigRequested;
         }
     };
 
@@ -363,7 +403,6 @@ where
         }
     };
 
-    // Enviar y vaciar de inmediato el primer bloque (SPS/PPS/IDR) para arranque instantáneo
     if let Err(e) = writer.write_all(&buf[..first_bytes]).await {
         if is_clean_disconnect(&e) {
             println!("ℹ️ Cliente {} desconectado limpiamente ({})", peer, e.kind());
@@ -383,8 +422,8 @@ where
         let read_res = tokio::select! {
             res = stdout.read(&mut buf) => res,
             Ok(_) = rx.changed() => {
-                println!("🔄 Cambio de monitor solicitado para {}; reiniciando captura", peer);
-                break AttemptOutcome::MonitorSwitched;
+                println!("🔄 Reconfiguración de monitor/calidad solicitada para {}; reiniciando captura", peer);
+                break AttemptOutcome::ReconfigRequested;
             }
         };
 
@@ -460,6 +499,7 @@ fn should_trigger_fallback(outcome: &AttemptOutcome) -> bool {
 async fn serve_video_stream<W>(
     writer: &mut W,
     monitor: &str,
+    quality: StreamQuality,
     session_cfg: &DaemonConfig,
     rx: &mut watch::Receiver<u64>,
     peer: std::net::SocketAddr,
@@ -469,12 +509,17 @@ async fn serve_video_stream<W>(
     let dri = detect_dri_device();
     let has_nvidia = dri.as_ref().map(|d| d.has_nvidia).unwrap_or(false);
     let libva_driver = dri.as_ref().and_then(|d| d.libva_driver.as_deref());
+    let preset = effective_preset(quality);
 
-    // 1. Intento principal: wl-screenrec con selección DRI correcta (Intel renderD128 o NVIDIA)
-    let hw_args = build_wl_screenrec_hw_args(monitor, session_cfg, dri.as_ref());
+    // 1. Intento principal: wl-screenrec con selección DRI correcta y límite de bitrate/resolución
+    let hw_args = build_wl_screenrec_hw_args(monitor, session_cfg, quality, dri.as_ref());
     println!(
-        "🎬 Lanzando wl-screenrec (HW) en monitor '{}': {:?} (LIBVA_DRIVER_NAME={:?}, has_nvidia={})",
-        monitor, hw_args, libva_driver, has_nvidia
+        "🎬 Lanzando wl-screenrec (HW, calidad={}) en monitor '{}': {:?} (LIBVA_DRIVER_NAME={:?}, has_nvidia={})",
+        quality.as_str(),
+        monitor,
+        hw_args,
+        libva_driver,
+        has_nvidia
     );
 
     let first = run_encoder_process("wl-screenrec", &hw_args, libva_driver, writer, rx, peer).await;
@@ -491,10 +536,12 @@ async fn serve_video_stream<W>(
         let wf_path = wf_bin.to_string_lossy().to_string();
 
         if has_nvidia {
-            let nvenc_args = build_wf_recorder_nvenc_args(monitor, session_cfg);
+            let nvenc_args = build_wf_recorder_nvenc_args(monitor, quality);
             println!(
-                "🚀 Fallback hardware NVIDIA (wf-recorder h264_nvenc) en '{}': {:?}",
-                monitor, nvenc_args
+                "🚀 Fallback hardware NVIDIA (wf-recorder h264_nvenc, calidad={}) en '{}': {:?}",
+                quality.as_str(),
+                monitor,
+                nvenc_args
             );
             let nvenc_res =
                 run_encoder_process(&wf_path, &nvenc_args, None, writer, rx, peer).await;
@@ -506,10 +553,12 @@ async fn serve_video_stream<W>(
             }
         }
 
-        let x264_args = build_wf_recorder_x264_args(monitor, session_cfg);
+        let x264_args = build_wf_recorder_x264_args(monitor, quality);
         println!(
-            "🛟 Fallback software (wf-recorder libx264 ultrafast/zerolatency) en '{}': {:?}",
-            monitor, x264_args
+            "🛟 Fallback software (wf-recorder libx264, calidad={}) en '{}': {:?}",
+            quality.as_str(),
+            monitor,
+            x264_args
         );
         let x264_res = run_encoder_process(&wf_path, &x264_args, None, writer, rx, peer).await;
         if !should_trigger_fallback(&x264_res) {
@@ -518,7 +567,7 @@ async fn serve_video_stream<W>(
     }
 
     // 3. Último recurso si wf-recorder no está disponible: wl-screenrec --no-hw + libx264
-    let sw_args = vec![
+    let mut sw_args = vec![
         "--no-hw".to_string(),
         "-o".to_string(),
         monitor.to_string(),
@@ -527,22 +576,30 @@ async fn serve_video_stream<W>(
         "--ffmpeg-encoder".to_string(),
         "libx264".to_string(),
         "--ffmpeg-encoder-options".to_string(),
-        "preset=ultrafast,tune=zerolatency".to_string(),
+        format!(
+            "preset=ultrafast,tune=zerolatency,bf=0,crf={},maxrate={},bufsize={}",
+            preset.x264_crf, preset.maxrate_bps, preset.bufsize_bps
+        ),
         "--encode-pixfmt".to_string(),
         "yuv420p".to_string(),
         "--ffmpeg-muxer".to_string(),
         "h264".to_string(),
         "--gop-size".to_string(),
-        session_cfg.gop_size.to_string(),
+        preset.gop.to_string(),
         "--max-fps".to_string(),
-        session_cfg.fps.to_string(),
-        "-f".to_string(),
-        "/dev/stdout".to_string(),
+        preset.fps.to_string(),
     ];
+    if let Some(res) = preset.wl_encode_resolution {
+        sw_args.push("--encode-resolution".to_string());
+        sw_args.push(res.to_string());
+    }
+    sw_args.extend(["-f".to_string(), "/dev/stdout".to_string()]);
 
     println!(
-        "🛟 Último fallback software (wl-screenrec --no-hw libx264) en '{}': {:?}",
-        monitor, sw_args
+        "🛟 Último fallback software (wl-screenrec --no-hw libx264, calidad={}) en '{}': {:?}",
+        quality.as_str(),
+        monitor,
+        sw_args
     );
     let _ = run_encoder_process("wl-screenrec", &sw_args, None, writer, rx, peer).await;
 }
@@ -550,7 +607,9 @@ async fn serve_video_stream<W>(
 pub async fn start_video_server(
     addr: &str,
     target_output: Arc<RwLock<String>>,
-    monitor_rx: watch::Receiver<u64>,
+    target_quality: Arc<RwLock<StreamQuality>>,
+    reconfig_rx: watch::Receiver<u64>,
+    release_all_tx: watch::Sender<u64>,
     config: DaemonConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(addr).await?;
@@ -560,10 +619,14 @@ pub async fn start_video_server(
             format!("No se pudo inicializar TLS 1.3: {}", e),
         )
     })?;
+    let active_sessions = Arc::new(AtomicUsize::new(0));
 
     println!(
-        "📺 Molex H.264 Video Server listo en {} (TLS 1.3 + fallback TCP, codec={}, gop={}, max_fps={}, experimental_vulkan={})",
-        addr, config.codec, config.gop_size, config.fps, config.experimental_vulkan
+        "📺 Molex H.264 Video Server listo en {} (TLS 1.3 + fallback TCP, calidad={}, codec={}, experimental_vulkan={})",
+        addr,
+        config.quality.as_str(),
+        config.codec,
+        config.experimental_vulkan
     );
 
     if let Some(dri) = detect_dri_device() {
@@ -579,39 +642,54 @@ pub async fn start_video_server(
         println!("🎥 Cliente conectado al stream H.264: {}", peer);
 
         let output_ref = target_output.clone();
-        let mut rx = monitor_rx.clone();
+        let quality_ref = target_quality.clone();
+        let mut rx = reconfig_rx.clone();
         let session_cfg = config.clone();
         let acceptor = tls_acceptor.clone();
+        let release_tx = release_all_tx.clone();
+        let sessions_ref = active_sessions.clone();
 
         tokio::spawn(async move {
+            // Marcar como vista la configuración vigente antes de leerla para que `rx.changed()`
+            // solo reaccione a cambios futuros durante esta sesión (y no a SET_QUALITY/SET_MONITOR previos).
+            let _ = rx.borrow_and_update();
             let monitor = output_ref.read().await.clone();
+            let quality = *quality_ref.read().await;
 
             // Detección instantánea de TLS ClientHello (0x16 0x03), sondas TCP (EOF inmediato) y clientes legacy
             let mut peek_buf = [0u8; 2];
-            let is_tls = match tokio::time::timeout(TLS_PEEK_TIMEOUT, socket.peek(&mut peek_buf)).await
-            {
-                Ok(Ok(0)) | Ok(Err(_)) => {
-                    // Sonda TCP de latencia/disponibilidad cerrada inmediatamente: no lanzar codificador
-                    return;
-                }
-                Ok(Ok(n)) if n >= 2 && peek_buf[0] == 0x16 && peek_buf[1] == 0x03 => true,
-                _ => false,
-            };
+            let is_tls =
+                match tokio::time::timeout(TLS_PEEK_TIMEOUT, socket.peek(&mut peek_buf)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) => {
+                        // Sonda TCP de latencia/ruta cerrada inmediatamente: no lanzar codificador
+                        return;
+                    }
+                    Ok(Ok(n)) if n >= 2 && peek_buf[0] == 0x16 && peek_buf[1] == 0x03 => true,
+                    _ => false,
+                };
+
+            sessions_ref.fetch_add(1, Ordering::SeqCst);
 
             if is_tls {
                 match acceptor.accept(socket).await {
                     Ok(mut tls_stream) => {
                         let (_, server_conn) = tls_stream.get_ref();
                         println!(
-                            "🔒 Stream cifrado {:?} ({:?}) con {}",
+                            "🔒 Stream cifrado {:?} ({:?}) calidad={} con {}",
                             server_conn.protocol_version(),
-                            server_conn
-                                .negotiated_cipher_suite()
-                                .map(|c| c.suite()),
+                            server_conn.negotiated_cipher_suite().map(|c| c.suite()),
+                            quality.as_str(),
                             peer
                         );
-                        serve_video_stream(&mut tls_stream, &monitor, &session_cfg, &mut rx, peer)
-                            .await;
+                        serve_video_stream(
+                            &mut tls_stream,
+                            &monitor,
+                            quality,
+                            &session_cfg,
+                            &mut rx,
+                            peer,
+                        )
+                        .await;
                         let _ = tls_stream.shutdown().await;
                     }
                     Err(e) => {
@@ -620,11 +698,27 @@ pub async fn start_video_server(
                 }
             } else {
                 println!(
-                    "🔓 Cliente legacy sin ClientHello TLS ({}); usando TCP directo (protegido por Tailscale)",
-                    peer
+                    "🔓 Cliente legacy sin ClientHello TLS ({}, calidad={}); usando TCP directo",
+                    peer,
+                    quality.as_str()
                 );
-                serve_video_stream(&mut socket, &monitor, &session_cfg, &mut rx, peer).await;
+                serve_video_stream(
+                    &mut socket,
+                    &monitor,
+                    quality,
+                    &session_cfg,
+                    &mut rx,
+                    peer,
+                )
+                .await;
                 let _ = socket.shutdown().await;
+            }
+
+            let remaining = sessions_ref.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+            if remaining == 0 {
+                // Al cerrar la última sesión remota, liberar de inmediato cualquier modificador virtual (Super/Shift/Ctrl/Alt)
+                let next = release_tx.borrow().wrapping_add(1);
+                let _ = release_tx.send(next);
             }
 
             println!("🔌 Sesión H.264 cerrada con {}", peer);
@@ -669,7 +763,6 @@ mod tests {
         assert_eq!(sel.libva_driver.as_deref(), Some("iHD"));
         assert!(sel.has_nvidia);
 
-        // Si el usuario ya definió LIBVA_DRIVER_NAME, no se sobreescribe
         let sel_override = detect_dri_device_from(&dri, &drm, Some("i965")).unwrap();
         assert_eq!(sel_override.libva_driver, None);
 
@@ -687,38 +780,46 @@ mod tests {
         std::fs::write(drm.join("renderD129/device/vendor"), b"0x10de\n").unwrap();
 
         let sel = detect_dri_device_from(&dri, &drm, None).unwrap();
-        assert!(
-            sel.device_path.ends_with("renderD129"),
-            "Debe priorizar renderD129 (NVIDIA) sobre renderD128 (AMD), obtuvo {}",
-            sel.device_path
-        );
+        assert!(sel.device_path.ends_with("renderD129"));
         assert_eq!(sel.vendor.as_deref(), Some("0x10de"));
         assert_eq!(sel.libva_driver, None);
         assert!(sel.has_nvidia);
 
         let cfg = DaemonConfig::default();
-        let hw_args = build_wl_screenrec_hw_args("HDMI-A-2", &cfg, Some(&sel));
+        let hw_args =
+            build_wl_screenrec_hw_args("HDMI-A-2", &cfg, StreamQuality::Balanced, Some(&sel));
         let dri_idx = hw_args.iter().position(|a| a == "--dri-device").unwrap();
         assert!(hw_args[dri_idx + 1].ends_with("renderD129"));
+        assert!(hw_args.contains(&"bf=0".to_string()));
 
         let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
-    fn builds_wf_recorder_nvenc_and_x264_args_with_overwrite_flag() {
-        let cfg = DaemonConfig::default();
-        let nvenc = build_wf_recorder_nvenc_args("HDMI-A-2", &cfg);
-        assert!(nvenc.contains(&"-y".to_string()));
-        assert!(nvenc.contains(&"h264_nvenc".to_string()));
-        assert!(nvenc.contains(&"preset=p1".to_string()));
-        assert!(nvenc.contains(&"tune=ull".to_string()));
-        assert!(nvenc.contains(&"zerolatency=1".to_string()));
+    fn builds_quality_presets_with_zero_bframes_and_scaling() {
+        let low_nvenc = build_wf_recorder_nvenc_args("HDMI-A-2", StreamQuality::Low);
+        assert!(low_nvenc.contains(&"-y".to_string()));
+        assert!(low_nvenc.contains(&"bf=0".to_string()));
+        assert!(low_nvenc.contains(&"b=2500000".to_string()));
+        assert!(low_nvenc.contains(&"30".to_string()));
+        assert!(low_nvenc.iter().any(|a| a.contains("scale=1280:-2")));
 
-        let x264 = build_wf_recorder_x264_args("HDMI-A-2", &cfg);
-        assert!(x264.contains(&"-y".to_string()));
-        assert!(x264.contains(&"libx264".to_string()));
-        assert!(x264.contains(&"preset=ultrafast".to_string()));
-        assert!(x264.contains(&"tune=zerolatency".to_string()));
+        let bal_nvenc = build_wf_recorder_nvenc_args("HDMI-A-2", StreamQuality::Balanced);
+        assert!(bal_nvenc.contains(&"b=5000000".to_string()));
+        assert!(bal_nvenc.iter().any(|a| a.contains("min(1920")));
+
+        let high_nvenc = build_wf_recorder_nvenc_args("HDMI-A-2", StreamQuality::High);
+        assert!(high_nvenc.contains(&"b=10000000".to_string()));
+        assert!(high_nvenc.contains(&"60".to_string()));
+        assert!(!high_nvenc.contains(&"-F".to_string()));
+
+        let low_x264 = build_wf_recorder_x264_args("HDMI-A-2", StreamQuality::Low);
+        assert!(low_x264.contains(&"libx264".to_string()));
+        assert!(low_x264.contains(&"preset=ultrafast".to_string()));
+        assert!(low_x264.contains(&"tune=zerolatency".to_string()));
+        assert!(low_x264.contains(&"bf=0".to_string()));
+        assert!(low_x264.contains(&"maxrate=2500000".to_string()));
+        assert!(low_x264.iter().any(|a| a.contains("scale=1280:-2")));
     }
 
     #[test]
@@ -746,9 +847,6 @@ mod tests {
         .await;
 
         assert_eq!(outcome, AttemptOutcome::FirstFrameTimeout);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "El watchdog debe matar el proceso colgado sin esperar los 10s"
-        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

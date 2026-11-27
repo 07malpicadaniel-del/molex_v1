@@ -77,10 +77,13 @@ export interface WakeResult {
   elapsed_secs: number;
 }
 
+export type StreamQuality = "low" | "balanced" | "high";
+
 export interface StreamStats {
   active: boolean;
   connected: boolean;
   encrypted?: boolean;
+  hw_accel?: string;
   host: string;
   port: number;
   width: number;
@@ -101,6 +104,8 @@ export interface VideoEndpointInfo {
 export interface ConnectionSummary {
   device: DeviceProfile;
   host_used: string;
+  via_tailscale?: boolean;
+  route_rtt_ms?: number | null;
   ssh_connected: boolean;
   ssh_error: string | null;
   monitors: MonitorInfo[];
@@ -137,6 +142,7 @@ export interface DesktopSettings {
   hide_local_cursor_in_stream: boolean;
   sticky_super_default: boolean;
   decoder_threads: number;
+  stream_quality?: StreamQuality;
 }
 
 export type NavTab = "devices" | "remote" | "ssh" | "metrics" | "settings";

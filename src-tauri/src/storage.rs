@@ -4,6 +4,18 @@ use std::path::PathBuf;
 use molex_core::DeviceProfile;
 use serde::{Deserialize, Serialize};
 
+fn default_stream_quality() -> String {
+    "balanced".to_string()
+}
+
+pub fn normalize_stream_quality(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" | "lite" | "720p" | "720p30" => "low".to_string(),
+        "high" | "native" | "1080p60" | "60" => "high".to_string(),
+        _ => "balanced".to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DesktopSettings {
     pub target_fps: u32,
@@ -11,6 +23,8 @@ pub struct DesktopSettings {
     pub hide_local_cursor_in_stream: bool,
     pub sticky_super_default: bool,
     pub decoder_threads: u32,
+    #[serde(default = "default_stream_quality")]
+    pub stream_quality: String,
 }
 
 impl Default for DesktopSettings {
@@ -21,6 +35,7 @@ impl Default for DesktopSettings {
             hide_local_cursor_in_stream: false,
             sticky_super_default: false,
             decoder_threads: 4,
+            stream_quality: default_stream_quality(),
         }
     }
 }
@@ -101,6 +116,7 @@ impl PersistedStore {
     pub fn save_settings(&mut self, mut settings: DesktopSettings) -> Result<DesktopSettings, String> {
         settings.target_fps = settings.target_fps.clamp(15, 144);
         settings.decoder_threads = settings.decoder_threads.clamp(1, 16);
+        settings.stream_quality = normalize_stream_quality(&settings.stream_quality);
         self.data.settings = settings.clone();
         self.persist()?;
         Ok(settings)

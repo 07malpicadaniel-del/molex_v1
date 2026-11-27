@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Sidebar } from "./components/Sidebar";
 import { molexApi } from "./lib/tauriApi";
 import { DevicesScreen } from "./screens/DevicesScreen";
@@ -11,6 +11,7 @@ import type {
   DeviceProfile,
   MonitorInfo,
   NavTab,
+  StreamQuality,
   TailscaleStatus,
   TerminalEntry,
   VideoEndpointInfo,
@@ -23,6 +24,7 @@ const DEFAULT_SETTINGS: DesktopSettings = {
   hide_local_cursor_in_stream: false,
   sticky_super_default: false,
   decoder_threads: 4,
+  stream_quality: "balanced",
 };
 
 export function App() {
@@ -48,6 +50,18 @@ export function App() {
   const [sshCwd, setSshCwd] = useState<string>("");
   const [terminalLogs, setTerminalLogs] = useState<TerminalEntry[]>([]);
 
+  const devicesRef = useRef<DeviceProfile[]>([]);
+  const settingsRef = useRef<DesktopSettings>(DEFAULT_SETTINGS);
+  const autoConnectHandledRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    devicesRef.current = devices;
+  }, [devices]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
   const refreshTailscale = useCallback(async () => {
     setTailscaleLoading(true);
     try {
@@ -61,6 +75,39 @@ export function App() {
     }
   }, []);
 
+  const handleConnectDevice = useCallback(async (profile: DeviceProfile) => {
+    setConnectingDeviceId(profile.id);
+    try {
+      const summary = await molexApi.connectDevice(profile);
+      setActiveDevice(summary.device);
+      setActiveHost(summary.host_used);
+      setMonitors(summary.monitors);
+      const focused =
+        summary.monitors.find((m) => m.focused)?.name ?? summary.monitors[0]?.name ?? null;
+      setSelectedMonitor(focused);
+      setVideoEndpoint(summary.video_endpoint);
+      setSshCwd(summary.cwd);
+
+      const now = new Date().toLocaleTimeString();
+      const routeTag = summary.via_tailscale ? "Tailscale" : "LAN Directo";
+      const rttTag = summary.route_rtt_ms ? ` · ${summary.route_rtt_ms}ms` : "";
+      const bootEntries: TerminalEntry[] = [
+        {
+          id: `${Date.now()}-conn`,
+          kind: summary.ssh_connected ? "info" : "error",
+          text: summary.ssh_connected
+            ? `Conectado por SSH (${routeTag}${rttTag}) a ${summary.device.username}@${summary.host_used} (${summary.cwd || "~"})`
+            : `SSH no disponible: ${summary.ssh_error || "Error de autenticación/red"}`,
+          timestamp: now,
+        },
+      ];
+      setTerminalLogs(bootEntries);
+      setActiveTab("remote");
+    } finally {
+      setConnectingDeviceId(null);
+    }
+  }, []);
+
   useEffect(() => {
     molexApi.listDevices().then(setDevices).catch(console.error);
     molexApi.getSettings().then(setSettings).catch(console.error);
@@ -71,6 +118,30 @@ export function App() {
     molexApi
       .onWakeProgress((progress) => {
         setWakingDevices((prev) => ({ ...prev, [progress.device_id]: progress }));
+
+        if (
+          progress.stage === "ready" &&
+          settingsRef.current.auto_connect_after_wol &&
+          !autoConnectHandledRef.current.has(progress.device_id)
+        ) {
+          autoConnectHandledRef.current.add(progress.device_id);
+          const saved = devicesRef.current.find((d) => d.id === progress.device_id);
+          if (saved) {
+            const resolvedHost = progress.resolved_host || saved.host;
+            const viaTs = resolvedHost.startsWith("100.");
+            const resolvedProfile: DeviceProfile = viaTs
+              ? {
+                  ...saved,
+                  host: saved.host || resolvedHost,
+                  tailscale_ip: saved.tailscale_ip || resolvedHost,
+                }
+              : {
+                  ...saved,
+                  host: resolvedHost,
+                };
+            handleConnectDevice(resolvedProfile).catch(console.error);
+          }
+        }
       })
       .then((fn) => {
         unlistenWake = fn;
@@ -95,7 +166,7 @@ export function App() {
       unlistenWake?.();
       unlistenMac?.();
     };
-  }, [refreshTailscale]);
+  }, [refreshTailscale, handleConnectDevice]);
 
   const handleToggleTailscale = async (enable: boolean) => {
     setTailscaleLoading(true);
@@ -123,52 +194,9 @@ export function App() {
     }
   };
 
-  const handleConnectDevice = async (profile: DeviceProfile) => {
-    setConnectingDeviceId(profile.id);
-    try {
-      const summary = await molexApi.connectDevice(profile);
-      setActiveDevice(summary.device);
-      setActiveHost(summary.host_used);
-      setMonitors(summary.monitors);
-      const focused =
-        summary.monitors.find((m) => m.focused)?.name ?? summary.monitors[0]?.name ?? null;
-      setSelectedMonitor(focused);
-      setVideoEndpoint(summary.video_endpoint);
-      setSshCwd(summary.cwd);
-
-      const now = new Date().toLocaleTimeString();
-      const bootEntries: TerminalEntry[] = [
-        {
-          id: `${Date.now()}-conn`,
-          kind: summary.ssh_connected ? "info" : "error",
-          text: summary.ssh_connected
-            ? `Conectado por SSH a ${summary.device.username}@${summary.host_used} (${summary.cwd || "~"})`
-            : `SSH no disponible: ${summary.ssh_error || "Error de autenticación/red"}`,
-          timestamp: now,
-        },
-      ];
-      setTerminalLogs(bootEntries);
-      setActiveTab("remote");
-    } finally {
-      setConnectingDeviceId(null);
-    }
-  };
-
   const handleWakeDevice = async (profile: DeviceProfile) => {
-    const result = await molexApi.wakeAndWaitDevice(profile);
-    if (settings.auto_connect_after_wol) {
-      const resolvedProfile: DeviceProfile = result.via_tailscale
-        ? {
-            ...profile,
-            host: profile.host || result.resolved_host,
-            tailscale_ip: profile.tailscale_ip || result.resolved_host,
-          }
-        : {
-            ...profile,
-            host: result.resolved_host || profile.host,
-          };
-      await handleConnectDevice(resolvedProfile);
-    }
+    autoConnectHandledRef.current.delete(profile.id);
+    await molexApi.wakeAndWaitDevice(profile);
   };
 
   const handleDisconnect = async () => {
@@ -186,6 +214,13 @@ export function App() {
   const handleSelectMonitor = async (monitorName: string) => {
     setSelectedMonitor(monitorName);
     await molexApi.switchMonitor(monitorName);
+    const endpoint = await molexApi.getVideoEndpoint();
+    setVideoEndpoint(endpoint);
+  };
+
+  const handleSelectQuality = async (quality: StreamQuality) => {
+    const saved = await molexApi.setStreamQuality(quality);
+    setSettings((prev) => ({ ...prev, stream_quality: saved }));
     const endpoint = await molexApi.getVideoEndpoint();
     setVideoEndpoint(endpoint);
   };
@@ -282,10 +317,12 @@ export function App() {
             activeHost={activeHost}
             monitors={monitors}
             selectedMonitor={selectedMonitor}
+            streamQuality={settings.stream_quality ?? "balanced"}
             videoEndpoint={videoEndpoint}
             tailscaleStatus={tailscaleStatus}
             settings={settings}
             onSelectMonitor={handleSelectMonitor}
+            onSelectQuality={handleSelectQuality}
             onRefreshMonitors={handleRefreshMonitors}
             onDisconnect={handleDisconnect}
             onNavigateDevices={() => setActiveTab("devices")}

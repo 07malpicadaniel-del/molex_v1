@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Gauge,
   Keyboard,
   Maximize2,
   Minimize2,
@@ -24,6 +25,7 @@ import type {
   DesktopSettings,
   DeviceProfile,
   MonitorInfo,
+  StreamQuality,
   StreamStats,
   TailscaleStatus,
   VideoEndpointInfo,
@@ -34,25 +36,35 @@ interface RemoteScreenProps {
   activeHost: string | null;
   monitors: MonitorInfo[];
   selectedMonitor: string | null;
+  streamQuality: StreamQuality;
   videoEndpoint: VideoEndpointInfo | null;
   tailscaleStatus: TailscaleStatus | null;
   settings: DesktopSettings;
   onSelectMonitor: (name: string) => Promise<void>;
+  onSelectQuality: (quality: StreamQuality) => Promise<void>;
   onRefreshMonitors: () => Promise<void>;
   onDisconnect: () => Promise<void>;
   onNavigateDevices: () => void;
   onNavigateSsh: () => void;
 }
 
+const QUALITY_OPTIONS: { id: StreamQuality; label: string; hint: string }[] = [
+  { id: "low", label: "720p30 Ligero", hint: "2.5 Mbps · Wi-Fi 2.4 GHz / Laptop ligera" },
+  { id: "balanced", label: "1080p30", hint: "5 Mbps · Equilibrado (por defecto)" },
+  { id: "high", label: "1080p60", hint: "10 Mbps · Resolución nativa a 60 FPS" },
+];
+
 export const RemoteScreen: React.FC<RemoteScreenProps> = ({
   activeDevice,
   activeHost,
   monitors,
   selectedMonitor,
+  streamQuality,
   videoEndpoint,
   tailscaleStatus,
   settings,
   onSelectMonitor,
+  onSelectQuality,
   onRefreshMonitors,
   onDisconnect,
   onNavigateDevices,
@@ -60,10 +72,13 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
 }) => {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const pressedKeysRef = useRef<Set<number>>(new Set());
+  const wsInputSenderRef = useRef<((datagram: string) => boolean) | null>(null);
 
   const [hudVisible, setHudVisible] = useState(true);
   const [monitorMenuOpen, setMonitorMenuOpen] = useState(false);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
   const [combosMenuOpen, setCombosMenuOpen] = useState(false);
+  const [switchingQuality, setSwitchingQuality] = useState(false);
   const [stickySuper, setStickySuper] = useState(settings.sticky_super_default);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
@@ -79,34 +94,64 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
     setStickySuper(settings.sticky_super_default);
   }, [settings.sticky_super_default]);
 
-  const releaseAllKeys = useCallback(() => {
-    if (pressedKeysRef.current.size === 0) return;
-    pressedKeysRef.current.forEach((code) => {
-      molexApi.inputKey(code, 0);
-    });
-    pressedKeysRef.current.clear();
+  const registerWsSender = useCallback(
+    (sender: ((datagram: string) => boolean) | null) => {
+      wsInputSenderRef.current = sender;
+    },
+    []
+  );
+
+  const sendKeyFast = useCallback((linuxCode: number, stateVal: 0 | 1 | 2) => {
+    if (!wsInputSenderRef.current?.(`K:${linuxCode}:${stateVal}`)) {
+      molexApi.inputKey(linuxCode, stateVal);
+    }
   }, []);
 
+  const releaseAllKeys = useCallback(() => {
+    if (pressedKeysRef.current.size > 0) {
+      pressedKeysRef.current.forEach((code) => {
+        sendKeyFast(code, 0);
+      });
+      pressedKeysRef.current.clear();
+    }
+    // Enviar siempre RELEASE_ALL para liberar modificadores en el host aunque WebKitGTK haya omitido keyup
+    if (!wsInputSenderRef.current?.("RELEASE_ALL")) {
+      molexApi.inputReleaseAll();
+    }
+  }, [sendKeyFast]);
+
   useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.hidden) releaseAllKeys();
+    };
+    window.addEventListener("blur", releaseAllKeys);
+    window.addEventListener("beforeunload", releaseAllKeys);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
+      window.removeEventListener("blur", releaseAllKeys);
+      window.removeEventListener("beforeunload", releaseAllKeys);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       releaseAllKeys();
     };
   }, [releaseAllKeys]);
 
-  // Poll stream stats y latencia RTT cada segundo mientras la vista remota está activa
+  // Poll local de stats cada 1s (cero tráfico de red) y RTT remoto cada 3s
   useEffect(() => {
     if (!activeDevice || !activeHost) return;
     let cancelled = false;
+    let tick = 0;
 
     const poll = async () => {
+      tick += 1;
       try {
-        const [st, ping] = await Promise.all([
-          molexApi.getStreamStats(),
-          molexApi.measureLatency(activeHost, activeDevice.video_port).catch(() => null),
-        ]);
-        if (!cancelled) {
-          setStats(st);
-          if (ping !== null) setRttMs(ping);
+        const st = await molexApi.getStreamStats();
+        if (!cancelled) setStats(st);
+
+        if (tick === 1 || tick % 3 === 0) {
+          const ping = await molexApi
+            .measureLatency(activeHost, activeDevice.video_port)
+            .catch(() => null);
+          if (!cancelled && ping !== null) setRttMs(ping);
         }
       } catch {
         // Ignorar errores transitorios
@@ -135,20 +180,20 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
     if (linuxCode === null) return;
 
     if (e.repeat) {
-      molexApi.inputKey(linuxCode, 2);
+      sendKeyFast(linuxCode, 2);
       return;
     }
 
     if (stickySuper && linuxCode !== LINUX_KEY_LEFTMETA) {
-      molexApi.inputKey(LINUX_KEY_LEFTMETA, 1);
-      molexApi.inputKey(linuxCode, 1);
+      sendKeyFast(LINUX_KEY_LEFTMETA, 1);
+      sendKeyFast(linuxCode, 1);
       pressedKeysRef.current.add(LINUX_KEY_LEFTMETA);
       pressedKeysRef.current.add(linuxCode);
       return;
     }
 
     pressedKeysRef.current.add(linuxCode);
-    molexApi.inputKey(linuxCode, 1);
+    sendKeyFast(linuxCode, 1);
   };
 
   const handleKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -158,11 +203,11 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
     if (linuxCode === null) return;
 
     pressedKeysRef.current.delete(linuxCode);
-    molexApi.inputKey(linuxCode, 0);
+    sendKeyFast(linuxCode, 0);
 
     if (stickySuper && linuxCode !== LINUX_KEY_LEFTMETA) {
       pressedKeysRef.current.delete(LINUX_KEY_LEFTMETA);
-      molexApi.inputKey(LINUX_KEY_LEFTMETA, 0);
+      sendKeyFast(LINUX_KEY_LEFTMETA, 0);
     }
   };
 
@@ -170,6 +215,21 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
     setCombosMenuOpen(false);
     await molexApi.inputKeyCombo(keycodes);
     viewportRef.current?.focus();
+  };
+
+  const handleQualityChange = async (q: StreamQuality) => {
+    setQualityMenuOpen(false);
+    if (q === streamQuality) {
+      viewportRef.current?.focus();
+      return;
+    }
+    setSwitchingQuality(true);
+    try {
+      await onSelectQuality(q);
+    } finally {
+      setSwitchingQuality(false);
+      viewportRef.current?.focus();
+    }
   };
 
   const toggleFullscreen = async () => {
@@ -185,7 +245,7 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
         <h2 className="mt-4 text-xl font-bold text-molex-text">Sin sesión remota activa</h2>
         <p className="mt-1 max-w-md text-sm text-molex-muted">
           Selecciona un equipo guardado o un nodo de Tailscale en la pestaña Dispositivos para
-          iniciar la transmisión H.264 a 60 FPS.
+          iniciar la transmisión H.264 de baja latencia.
         </p>
         <button
           type="button"
@@ -203,6 +263,8 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
   const displayW = canvasMetrics?.width || stats?.width || activeMonitorObj?.width || 0;
   const displayH = canvasMetrics?.height || stats?.height || activeMonitorObj?.height || 0;
   const isViaTailscale = activeHost.startsWith("100.");
+  const activeQualityMeta =
+    QUALITY_OPTIONS.find((q) => q.id === streamQuality) ?? QUALITY_OPTIONS[1];
 
   return (
     <div
@@ -224,6 +286,7 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
         onWheelInput={(dx, dy) => molexApi.inputWheel(dx, dy)}
         onFrameMetrics={handleFrameMetrics}
         onFocusCanvas={() => viewportRef.current?.focus()}
+        onRegisterInputSender={registerWsSender}
       />
 
       {/* Connecting / Error Non-Blocking Banner */}
@@ -256,7 +319,7 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
               }`}
             >
               {stats.error ||
-                "Conectando al socket TCP de wl-screenrec en molex_daemon..."}
+                "Conectando al socket TLS/TCP de molex_daemon..."}
             </p>
             {!stats.active && stats.error?.includes("0 bytes") && (
               <p className="mt-2.5 rounded-lg border border-molex-variant bg-molex-bg/80 px-3 py-2 text-left font-mono text-[11px] text-molex-muted">
@@ -302,6 +365,7 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
                 type="button"
                 onClick={() => {
                   setMonitorMenuOpen(!monitorMenuOpen);
+                  setQualityMenuOpen(false);
                   setCombosMenuOpen(false);
                 }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-molex-bg/90 px-2.5 py-1.5 text-xs font-medium text-molex-text hover:bg-molex-variant"
@@ -357,6 +421,48 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
               )}
             </div>
 
+            {/* Quality Profile Quick Selector */}
+            <div className="relative">
+              <button
+                type="button"
+                disabled={switchingQuality}
+                onClick={() => {
+                  setQualityMenuOpen(!qualityMenuOpen);
+                  setMonitorMenuOpen(false);
+                  setCombosMenuOpen(false);
+                }}
+                title="Cambiar perfil de calidad/bitrate en el host"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-molex-bg/90 px-2.5 py-1.5 text-xs font-medium text-molex-text hover:bg-molex-variant disabled:opacity-60"
+              >
+                <Gauge className="h-3.5 w-3.5 text-molex-accent" />
+                <span>{switchingQuality ? "Cambiando..." : activeQualityMeta.label}</span>
+                <ChevronDown className="h-3.5 w-3.5 text-molex-muted" />
+              </button>
+
+              {qualityMenuOpen && (
+                <div className="absolute left-0 top-full mt-2 w-64 rounded-xl border border-molex-variant bg-molex-surface p-1.5 shadow-2xl">
+                  <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-molex-muted">
+                    Perfil de Calidad H.264
+                  </div>
+                  {QUALITY_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => handleQualityChange(opt.id)}
+                      className={`flex w-full flex-col rounded-lg px-2.5 py-2 text-left transition ${
+                        opt.id === streamQuality
+                          ? "bg-molex-accent/20 text-molex-light"
+                          : "text-molex-text hover:bg-molex-variant"
+                      }`}
+                    >
+                      <span className="text-xs font-semibold">{opt.label}</span>
+                      <span className="text-[10px] text-molex-muted">{opt.hint}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <div className="h-5 w-px bg-molex-variant" />
 
             {/* Quick WM Shortcuts */}
@@ -384,6 +490,7 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
                 onClick={() => {
                   setCombosMenuOpen(!combosMenuOpen);
                   setMonitorMenuOpen(false);
+                  setQualityMenuOpen(false);
                 }}
                 className="inline-flex items-center gap-1 rounded-lg bg-molex-bg/90 px-2.5 py-1.5 text-xs font-medium text-molex-text hover:bg-molex-variant"
               >
@@ -431,25 +538,35 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
 
             <div className="h-5 w-px bg-molex-variant" />
 
-            {/* VPN & Latency Badges */}
-            <div className="inline-flex items-center gap-1.5 rounded-lg bg-molex-bg/90 px-2.5 py-1.5 text-[11px]">
-              {isViaTailscale || tailscaleStatus?.is_running ? (
-                <Shield className="h-3.5 w-3.5 text-emerald-400" />
+            {/* Route (LAN vs Tailscale) & Latency Badges */}
+            <div
+              title={`Host activo: ${activeHost}${tailscaleStatus?.is_running ? " (Tailscale disponible)" : ""}`}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-molex-bg/90 px-2.5 py-1.5 text-[11px]"
+            >
+              {isViaTailscale ? (
+                <Shield className="h-3.5 w-3.5 text-sky-400" />
               ) : (
-                <Wifi className="h-3.5 w-3.5 text-molex-accent" />
+                <Wifi className="h-3.5 w-3.5 text-emerald-400" />
               )}
-              <span className="font-medium text-molex-text">
-                {isViaTailscale
-                  ? "Tailscale"
-                  : tailscaleStatus?.is_running
-                    ? "LAN · VPN Activa"
-                    : "LAN Directo"}
+              <span className="font-semibold text-molex-text">
+                {isViaTailscale ? "Tailscale" : "LAN"}
               </span>
             </div>
 
             <div className="inline-flex items-center gap-2 rounded-lg bg-molex-bg/90 px-2.5 py-1.5 font-mono text-[11px] text-molex-light">
               {stats?.encrypted && (
-                <span className="text-emerald-300 font-semibold">TLS 1.3</span>
+                <span className="font-semibold text-emerald-300">TLS 1.3</span>
+              )}
+              {stats?.hw_accel && (
+                <span
+                  className={
+                    stats.hw_accel === "VA-API"
+                      ? "font-semibold text-cyan-300"
+                      : "text-molex-muted"
+                  }
+                >
+                  {stats.hw_accel}
+                </span>
               )}
               <span className="text-emerald-400">{displayFps.toFixed(0)} FPS</span>
               {displayW > 0 && (
@@ -459,7 +576,7 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
               )}
               {rttMs !== null && <span className="text-amber-300">{rttMs} ms</span>}
               {stats && stats.decode_ms > 0 && (
-                <span className="text-molex-muted">dec {stats.decode_ms.toFixed(1)}ms</span>
+                <span className="text-molex-light">dec {stats.decode_ms.toFixed(1)}ms</span>
               )}
             </div>
 
@@ -503,7 +620,9 @@ export const RemoteScreen: React.FC<RemoteScreenProps> = ({
             className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-molex-surface/80 px-3 py-1 text-xs text-molex-light backdrop-blur hover:bg-molex-variant"
           >
             <ChevronDown className="h-3.5 w-3.5 text-molex-accent" />
-            <span>{activeDevice.name} · {displayFps.toFixed(0)} FPS</span>
+            <span>
+              {activeDevice.name} · {isViaTailscale ? "Tailscale" : "LAN"} · {displayFps.toFixed(0)} FPS
+            </span>
           </button>
         )}
       </div>

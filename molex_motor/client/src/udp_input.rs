@@ -102,6 +102,47 @@ impl MolexInputClient {
             self.send_raw(msg.as_bytes());
         }
     }
+
+    pub fn send_set_quality(&self, quality: &str) {
+        let clean = quality.trim().to_ascii_lowercase();
+        if matches!(clean.as_str(), "low" | "balanced" | "high") {
+            let msg = format!("SET_QUALITY:{}", clean);
+            self.send_raw(msg.as_bytes());
+        }
+    }
+
+    /// Envía ráfaga redundante `RELEASE_ALL` (3x UDP) para asegurar que ningún modificador
+    /// (`Super`, `Shift`, `Ctrl`, `Alt`) o botón de ratón quede pegado en Niri/Hyprland.
+    pub fn send_release_all(&self) {
+        for i in 0..3 {
+            self.send_raw(b"RELEASE_ALL");
+            if i < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        }
+    }
+
+    /// Reenvía directamente un datagrama compacto (`M:`, `C:`, `W:`, `K:`, `RELEASE_ALL`, `SET_MONITOR:`, `SET_QUALITY:`)
+    /// sin allocaciones ni locks adicionales (usado por el puente WebSocket local de baja latencia).
+    pub fn send_datagram_text(&self, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return false;
+        }
+        let valid = trimmed == "RELEASE_ALL"
+            || trimmed == "RESET_INPUT"
+            || trimmed.starts_with("M:")
+            || trimmed.starts_with("C:")
+            || trimmed.starts_with("W:")
+            || trimmed.starts_with("K:")
+            || trimmed.starts_with("SET_MONITOR:")
+            || trimmed.starts_with("SET_QUALITY:");
+        if !valid {
+            return false;
+        }
+        self.send_raw(trimmed.as_bytes());
+        true
+    }
 }
 
 #[cfg_attr(feature = "uniffi-bindings", uniffi::export)]

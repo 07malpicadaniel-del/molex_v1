@@ -11,11 +11,89 @@ pub struct DetectedMonitor {
     pub compositor: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamQuality {
+    Low,
+    Balanced,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QualityPreset {
+    pub fps: u32,
+    pub gop: u32,
+    pub bitrate_bps: u64,
+    pub maxrate_bps: u64,
+    pub bufsize_bps: u64,
+    pub x264_crf: u8,
+    pub wf_scale_filter: Option<&'static str>,
+    pub wl_encode_resolution: Option<&'static str>,
+    pub wl_bitrate_arg: &'static str,
+}
+
+impl StreamQuality {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "lite" | "720p" | "720p30" => Some(Self::Low),
+            "balanced" | "medium" | "1080p" | "1080p30" => Some(Self::Balanced),
+            "high" | "native" | "1080p60" | "60" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+        }
+    }
+
+    pub fn preset(&self) -> QualityPreset {
+        match self {
+            Self::Low => QualityPreset {
+                fps: 30,
+                gop: 30,
+                bitrate_bps: 2_500_000,
+                maxrate_bps: 2_500_000,
+                bufsize_bps: 500_000,
+                x264_crf: 26,
+                wf_scale_filter: Some("scale=1280:-2:flags=fast_bilinear"),
+                wl_encode_resolution: Some("1280x720"),
+                wl_bitrate_arg: "312 kB",
+            },
+            Self::Balanced => QualityPreset {
+                fps: 30,
+                gop: 30,
+                bitrate_bps: 5_000_000,
+                maxrate_bps: 5_000_000,
+                bufsize_bps: 1_000_000,
+                x264_crf: 23,
+                wf_scale_filter: Some("scale='min(1920\\,iw)':-2:flags=fast_bilinear"),
+                wl_encode_resolution: Some("1920x1080"),
+                wl_bitrate_arg: "625 kB",
+            },
+            Self::High => QualityPreset {
+                fps: 60,
+                gop: 30,
+                bitrate_bps: 10_000_000,
+                maxrate_bps: 10_000_000,
+                bufsize_bps: 2_000_000,
+                x264_crf: 21,
+                wf_scale_filter: None,
+                wl_encode_resolution: None,
+                wl_bitrate_arg: "1250 kB",
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub monitor: Option<String>,
     pub video_port: u16,
     pub input_port: u16,
+    pub quality: StreamQuality,
     pub fps: u32,
     pub gop_size: u32,
     pub codec: String,
@@ -25,12 +103,15 @@ pub struct DaemonConfig {
 
 impl Default for DaemonConfig {
     fn default() -> Self {
+        let default_quality = StreamQuality::Balanced;
+        let preset = default_quality.preset();
         Self {
             monitor: None,
             video_port: 9091,
             input_port: 9090,
-            fps: 60,
-            gop_size: 30,
+            quality: default_quality,
+            fps: preset.fps,
+            gop_size: preset.gop,
             codec: "avc".to_string(),
             experimental_vulkan: false,
             low_power: None,
@@ -56,6 +137,14 @@ impl DaemonConfig {
         if let Ok(v) = std::env::var("MOLEX_INPUT_PORT") {
             if let Ok(port) = v.parse() {
                 cfg.input_port = port;
+            }
+        }
+        if let Ok(v) = std::env::var("MOLEX_QUALITY") {
+            if let Some(q) = StreamQuality::parse(&v) {
+                cfg.quality = q;
+                let preset = q.preset();
+                cfg.fps = preset.fps;
+                cfg.gop_size = preset.gop;
             }
         }
         if let Ok(v) = std::env::var("MOLEX_FPS") {
@@ -99,6 +188,14 @@ impl DaemonConfig {
                 "--input-port" => {
                     if let Some(val) = args.next().and_then(|s| s.parse().ok()) {
                         cfg.input_port = val;
+                    }
+                }
+                "--quality" | "-q" => {
+                    if let Some(val) = args.next().and_then(|s| StreamQuality::parse(&s)) {
+                        cfg.quality = val;
+                        let preset = val.preset();
+                        cfg.fps = preset.fps;
+                        cfg.gop_size = preset.gop;
                     }
                 }
                 "--fps" => {

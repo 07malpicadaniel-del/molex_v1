@@ -1,5 +1,7 @@
+use std::ffi::CString;
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
@@ -11,18 +13,26 @@ use ffmpeg_next::format::Pixel;
 use ffmpeg_next::frame::Video as VideoFrame;
 use ffmpeg_next::software::scaling::{Context as ScalerContext, Flags as ScalerFlags};
 use futures_util::{SinkExt, StreamExt};
+use molex_core::MolexInputClient;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 
 static FFMPEG_INIT: Once = Once::new();
+const WS_ACK_BYTE: u8 = 0x06;
+const WS_ACK_TIMEOUT: Duration = Duration::from_millis(250);
+
+type SharedInputClient = Arc<Mutex<Option<Arc<MolexInputClient>>>>;
+type LatestFrameSlot = Arc<Mutex<Option<(u64, Bytes)>>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StreamStats {
@@ -30,6 +40,8 @@ pub struct StreamStats {
     pub connected: bool,
     #[serde(default)]
     pub encrypted: bool,
+    #[serde(default)]
+    pub hw_accel: String,
     pub host: String,
     pub port: u16,
     pub width: u32,
@@ -71,6 +83,168 @@ impl Drop for ParserGuard {
     }
 }
 
+struct HwDeviceGuard {
+    ptr: *mut ffi::AVBufferRef,
+}
+
+impl Drop for HwDeviceGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::av_buffer_unref(&mut self.ptr) };
+        }
+    }
+}
+
+unsafe extern "C" fn select_vaapi_pixel_format(
+    _ctx: *mut ffi::AVCodecContext,
+    pix_fmts: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    if pix_fmts.is_null() {
+        return ffi::AVPixelFormat::AV_PIX_FMT_NONE;
+    }
+    let mut p = pix_fmts;
+    while *p != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+        if *p == ffi::AVPixelFormat::AV_PIX_FMT_VAAPI {
+            return ffi::AVPixelFormat::AV_PIX_FMT_VAAPI;
+        }
+        p = p.add(1);
+    }
+    *pix_fmts
+}
+
+#[cfg(target_os = "linux")]
+fn vaapi_render_node_candidates() -> Vec<Option<String>> {
+    let mut intel_or_amd = Vec::new();
+    let mut others = Vec::new();
+
+    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("renderD"))
+            .collect();
+        names.sort();
+
+        for name in names {
+            let vendor = std::fs::read_to_string(
+                Path::new("/sys/class/drm").join(&name).join("device/vendor"),
+            )
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+            let dev_path = format!("/dev/dri/{}", name);
+            match vendor.as_deref() {
+                Some("0x8086") | Some("0x1002") => intel_or_amd.push(Some(dev_path)),
+                // Evitamos probar VA-API sobre NVIDIA dGPU primero cuando ya hay iGPU Intel/AMD
+                Some("0x10de") => {}
+                _ => others.push(Some(dev_path)),
+            }
+        }
+    }
+
+    intel_or_amd.extend(others);
+    intel_or_amd.push(None);
+    intel_or_amd
+}
+
+#[cfg(target_os = "linux")]
+fn try_create_vaapi_device() -> Option<HwDeviceGuard> {
+    if matches!(
+        std::env::var("MOLEX_DISABLE_VAAPI").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE")
+    ) {
+        return None;
+    }
+
+    for candidate in vaapi_render_node_candidates() {
+        let mut ptr: *mut ffi::AVBufferRef = std::ptr::null_mut();
+        let c_dev = candidate.as_deref().and_then(|s| CString::new(s).ok());
+        let dev_ptr = c_dev
+            .as_ref()
+            .map(|c| c.as_ptr())
+            .unwrap_or(std::ptr::null());
+
+        let ret = unsafe {
+            ffi::av_hwdevice_ctx_create(
+                &mut ptr,
+                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+                dev_ptr,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ret >= 0 && !ptr.is_null() {
+            return Some(HwDeviceGuard { ptr });
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_create_vaapi_device() -> Option<HwDeviceGuard> {
+    None
+}
+
+/// Calcula los hilos óptimos para libavcodec reservando margen para UI/input en CPUs de 2 núcleos (Celeron N4020C).
+pub fn compute_decoder_threads(requested: u32, available_cpus: u32, using_vaapi: bool) -> u32 {
+    if using_vaapi {
+        return 1;
+    }
+    let cpus = available_cpus.max(1);
+    if cpus <= 2 {
+        1
+    } else {
+        requested.clamp(1, (cpus - 1).min(8))
+    }
+}
+
+struct OpenedDecoder {
+    decoder: codec::decoder::Video,
+    _hw_guard: Option<HwDeviceGuard>,
+    vaapi_enabled: bool,
+}
+
+fn open_h264_decoder(decoder_threads: u32, try_vaapi: bool) -> Result<OpenedDecoder, String> {
+    let codec = codec::decoder::find(Id::H264)
+        .ok_or_else(|| "No se encontró el decodificador H.264 en libavcodec".to_string())?;
+
+    let mut ctx = codec::context::Context::new_with_codec(codec);
+    let hw_guard = if try_vaapi {
+        try_create_vaapi_device()
+    } else {
+        None
+    };
+    let vaapi_enabled = hw_guard.is_some();
+
+    let available_cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(2);
+    let effective_threads = compute_decoder_threads(decoder_threads, available_cpus, vaapi_enabled);
+
+    unsafe {
+        let raw_ctx = ctx.as_mut_ptr();
+        (*raw_ctx).flags |= ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
+        (*raw_ctx).flags2 |= ffi::AV_CODEC_FLAG2_FAST as i32;
+        (*raw_ctx).skip_loop_filter = ffi::AVDiscard::AVDISCARD_NONREF;
+        (*raw_ctx).thread_count = effective_threads as i32;
+        (*raw_ctx).thread_type = ffi::FF_THREAD_SLICE as i32;
+        if let Some(ref guard) = hw_guard {
+            (*raw_ctx).hw_device_ctx = ffi::av_buffer_ref(guard.ptr);
+            (*raw_ctx).get_format = Some(select_vaapi_pixel_format);
+        }
+    }
+
+    let decoder = ctx
+        .decoder()
+        .video()
+        .map_err(|e| format!("Error abriendo decodificador H.264: {}", e))?;
+
+    Ok(OpenedDecoder {
+        decoder,
+        _hw_guard: hw_guard,
+        vaapi_enabled,
+    })
+}
+
 struct ActiveStreamHandle {
     running: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -79,20 +253,20 @@ struct ActiveStreamHandle {
 pub struct VideoPipeline {
     ws_port: u16,
     token: String,
-    latest_frame: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
+    latest_frame: LatestFrameSlot,
     frame_seq_tx: watch::Sender<u64>,
     stats: Arc<Mutex<StreamStats>>,
     active_handle: Mutex<Option<ActiveStreamHandle>>,
 }
 
 impl VideoPipeline {
-    pub fn start_server() -> Arc<Self> {
+    pub fn start_server(input_client: SharedInputClient) -> Arc<Self> {
         FFMPEG_INIT.call_once(|| {
             let _ = ffmpeg_next::init();
         });
 
         let token = uuid::Uuid::new_v4().to_string();
-        let latest_frame: Arc<Mutex<Option<Arc<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+        let latest_frame: LatestFrameSlot = Arc::new(Mutex::new(None));
         let (frame_seq_tx, _) = watch::channel(0u64);
         let stats = Arc::new(Mutex::new(StreamStats::default()));
 
@@ -130,6 +304,7 @@ impl VideoPipeline {
                 let expected_token = token.clone();
                 let frames_ref = latest_frame.clone();
                 let mut seq_rx = frame_seq_tx.subscribe();
+                let input_ref = input_client.clone();
 
                 tokio::spawn(async move {
                     let ws_stream = match accept_hdr_async(
@@ -159,32 +334,72 @@ impl VideoPipeline {
                         Err(_) => return,
                     };
 
-                    let (mut ws_tx, _ws_rx) = ws_stream.split();
+                    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+                    let ack_notify = Arc::new(Notify::new());
+                    let ack_tx = ack_notify.clone();
+                    let ws_closed = Arc::new(AtomicBool::new(false));
+                    let closed_rx = ws_closed.clone();
 
-                    // Enviar último frame disponible inmediatamente al conectar
-                    let initial_frame = frames_ref.lock().ok().and_then(|g| g.clone());
-                    if let Some(frame) = initial_frame {
-                        if ws_tx
-                            .send(Message::Binary(frame.as_slice().to_vec().into()))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-
-                    while seq_rx.changed().await.is_ok() {
-                        let frame_opt = frames_ref.lock().ok().and_then(|g| g.clone());
-                        if let Some(frame) = frame_opt {
-                            if ws_tx
-                                .send(Message::Binary(frame.as_slice().to_vec().into()))
-                                .await
-                                .is_err()
-                            {
-                                break;
+                    // Lector bidireccional: recibe ACKs de backpressure y datagramas compactos de input (M:, C:, W:, K:)
+                    // evitando por completo la serialización JSON de Tauri IPC en cada evento de mouse/teclado.
+                    let reader_task = tokio::spawn(async move {
+                        while let Some(msg_res) = ws_rx.next().await {
+                            match msg_res {
+                                Ok(Message::Binary(data)) => {
+                                    if data.first() == Some(&WS_ACK_BYTE) {
+                                        ack_tx.notify_one();
+                                    }
+                                }
+                                Ok(Message::Text(text)) => {
+                                    let s = text.as_str();
+                                    if s == "ACK" || s == "A" {
+                                        ack_tx.notify_one();
+                                    } else if let Some(client) =
+                                        input_ref.lock().ok().and_then(|g| g.clone())
+                                    {
+                                        client.send_datagram_text(s);
+                                    }
+                                }
+                                Ok(Message::Close(_)) | Err(_) => break,
+                                Ok(_) => {}
                             }
                         }
+                        closed_rx.store(true, Ordering::Relaxed);
+                        ack_tx.notify_one();
+                    });
+
+                    // Escritor con backpressure real (single-slot último frame + ACK de requestAnimationFrame)
+                    let mut last_sent_seq: u64 = 0;
+
+                    loop {
+                        if ws_closed.load(Ordering::Relaxed) {
+                            break;
+                        }
+
+                        let next_frame = frames_ref.lock().ok().and_then(|g| {
+                            g.as_ref()
+                                .filter(|(seq, _)| *seq > last_sent_seq)
+                                .map(|(seq, bytes)| (*seq, bytes.clone()))
+                        });
+
+                        let Some((seq, frame_bytes)) = next_frame else {
+                            if seq_rx.changed().await.is_err() {
+                                break;
+                            }
+                            continue;
+                        };
+
+                        if ws_tx.send(Message::Binary(frame_bytes)).await.is_err() {
+                            break;
+                        }
+                        last_sent_seq = seq;
+
+                        // Esperar ACK del cliente (con timeout de seguridad de 250 ms) antes de enviar el siguiente cuadro.
+                        // Mientras tanto `latest_frame` se sobrescribe en sitio, descartando cuadros intermedios obsoletos.
+                        let _ = tokio::time::timeout(WS_ACK_TIMEOUT, ack_notify.notified()).await;
                     }
+
+                    reader_task.abort();
                 });
             }
         });
@@ -209,7 +424,7 @@ impl VideoPipeline {
         self.latest_frame
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|arc| arc.as_ref().clone()))
+            .and_then(|g| g.as_ref().map(|(_, bytes)| bytes.to_vec()))
     }
 
     pub fn stop_stream(&self) {
@@ -399,7 +614,6 @@ fn connect_video_stream(
                 return Err(ConnectVideoError::ImmediateZeroBytesEof);
             }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                // El servidor remoto envió bytes H.264 sin TLS (daemon legacy)
                 fallback_to_plain = true;
                 break;
             }
@@ -483,7 +697,7 @@ fn run_stream_loop(
     port: u16,
     decoder_threads: u32,
     running: Arc<AtomicBool>,
-    latest_frame: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
+    latest_frame: LatestFrameSlot,
     frame_seq_tx: watch::Sender<u64>,
     stats_ref: Arc<Mutex<StreamStats>>,
 ) {
@@ -495,7 +709,7 @@ fn run_stream_loop(
         latest_frame,
         frame_seq_tx,
         stats_ref,
-        Duration::from_millis(1500),
+        Duration::from_millis(1200),
     );
 }
 
@@ -504,7 +718,7 @@ fn run_stream_loop_with_delay(
     port: u16,
     decoder_threads: u32,
     running: Arc<AtomicBool>,
-    latest_frame: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
+    latest_frame: LatestFrameSlot,
     frame_seq_tx: watch::Sender<u64>,
     stats_ref: Arc<Mutex<StreamStats>>,
     retry_delay: Duration,
@@ -591,7 +805,6 @@ fn run_stream_loop_with_delay(
             }
         }
 
-        // Reintento controlado si la sesión sigue activa
         let step = Duration::from_millis(50);
         let mut waited = Duration::ZERO;
         while waited < retry_delay {
@@ -609,43 +822,42 @@ fn decode_tcp_h264_session<R: Read>(
     tcp: &mut R,
     decoder_threads: u32,
     running: &AtomicBool,
-    latest_frame: &Arc<Mutex<Option<Arc<Vec<u8>>>>>,
+    latest_frame: &LatestFrameSlot,
     frame_seq_tx: &watch::Sender<u64>,
     stats_ref: &Arc<Mutex<StreamStats>>,
 ) -> Result<(), StreamSessionError> {
-    let codec = codec::decoder::find(Id::H264).ok_or_else(|| StreamSessionError::Other {
-        message: "No se encontró el decodificador H.264 en libavcodec".to_string(),
-        received_bytes: 0,
-    })?;
+    let mut opened = open_h264_decoder(decoder_threads, true)
+        .or_else(|_| open_h264_decoder(decoder_threads, false))
+        .map_err(|message| StreamSessionError::Other {
+            message,
+            received_bytes: 0,
+        })?;
 
-    let mut ctx = codec::context::Context::new_with_codec(codec);
-    unsafe {
-        let raw_ctx = ctx.as_mut_ptr();
-        (*raw_ctx).flags |= ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
-        (*raw_ctx).thread_count = decoder_threads.clamp(1, 8) as i32;
-        (*raw_ctx).thread_type = ffi::FF_THREAD_SLICE as i32;
+    if let Ok(mut s) = stats_ref.lock() {
+        s.hw_accel = if opened.vaapi_enabled {
+            "VA-API".to_string()
+        } else {
+            "CPU".to_string()
+        };
     }
-
-    let mut decoder = ctx.decoder().video().map_err(|e| StreamSessionError::Other {
-        message: format!("Error abriendo decodificador H.264: {}", e),
-        received_bytes: 0,
-    })?;
 
     let parser = ParserGuard::new_h264().map_err(|message| StreamSessionError::Other {
         message,
         received_bytes: 0,
     })?;
     let mut decoded_frame = VideoFrame::empty();
+    let mut sw_frame = VideoFrame::empty();
     let mut yuv_frame = VideoFrame::empty();
     let mut scaler: Option<(ScalerContext, u32, u32, Pixel)> = None;
 
-    let mut read_buf = vec![0u8; 256 * 1024];
+    let mut read_buf = vec![0u8; 128 * 1024];
     let mut seq = 0u64;
     let stream_start = Instant::now();
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
     let mut bytes_window = 0usize;
     let mut total_bytes_read = 0usize;
+    let mut vaapi_init_errors = 0u32;
 
     while running.load(Ordering::Relaxed) {
         let n = match tcp.read(&mut read_buf) {
@@ -684,7 +896,7 @@ fn decode_tcp_h264_session<R: Read>(
             let consumed = unsafe {
                 ffi::av_parser_parse2(
                     parser.ptr,
-                    decoder.as_mut_ptr(),
+                    opened.decoder.as_mut_ptr(),
                     &mut out_data,
                     &mut out_size,
                     read_buf[offset..n].as_ptr(),
@@ -709,83 +921,151 @@ fn decode_tcp_h264_session<R: Read>(
                 let pkt = ffmpeg_next::Packet::copy(pkt_bytes);
                 let decode_started = Instant::now();
 
-                if decoder.send_packet(&pkt).is_ok() {
-                    while decoder.receive_frame(&mut decoded_frame).is_ok() {
-                        let w = decoded_frame.width();
-                        let h = decoded_frame.height();
-                        let fmt = decoded_frame.format();
-                        if w == 0 || h == 0 {
-                            continue;
-                        }
-
-                        let frame_to_pack: &VideoFrame = if fmt == Pixel::YUV420P {
-                            &decoded_frame
-                        } else {
-                            let needs_new_scaler = match &scaler {
-                                Some((_, sw, sh, sfmt)) => *sw != w || *sh != h || *sfmt != fmt,
-                                None => true,
-                            };
-                            if needs_new_scaler {
-                                let sc = ScalerContext::get(
-                                    fmt,
-                                    w,
-                                    h,
-                                    Pixel::YUV420P,
-                                    w,
-                                    h,
-                                    ScalerFlags::FAST_BILINEAR,
-                                )
-                                .map_err(|e| StreamSessionError::Other {
-                                    message: format!("Error creando sws_scale: {}", e),
-                                    received_bytes: total_bytes_read,
-                                })?;
-                                scaler = Some((sc, w, h, fmt));
-                            }
-                            if let Some((ref mut sc, _, _, _)) = scaler {
-                                sc.run(&decoded_frame, &mut yuv_frame).map_err(|e| {
-                                    StreamSessionError::Other {
-                                        message: format!("Error convirtiendo pixel format: {}", e),
-                                        received_bytes: total_bytes_read,
+                match opened.decoder.send_packet(&pkt) {
+                    Ok(()) => {
+                        while opened.decoder.receive_frame(&mut decoded_frame).is_ok() {
+                            let is_hw_vaapi = decoded_frame.format() == Pixel::VAAPI;
+                            let source_frame: &VideoFrame = if is_hw_vaapi {
+                                let transfer_ok = unsafe {
+                                    ffi::av_frame_unref(sw_frame.as_mut_ptr());
+                                    ffi::av_hwframe_transfer_data(
+                                        sw_frame.as_mut_ptr(),
+                                        decoded_frame.as_ptr(),
+                                        0,
+                                    ) >= 0
+                                };
+                                if !transfer_ok {
+                                    if opened.vaapi_enabled && seq == 0 {
+                                        if let Ok(cpu_dec) =
+                                            open_h264_decoder(decoder_threads, false)
+                                        {
+                                            opened = cpu_dec;
+                                            if let Ok(mut s) = stats_ref.lock() {
+                                                s.hw_accel = "CPU".to_string();
+                                            }
+                                        }
                                     }
-                                })?;
+                                    continue;
+                                }
+                                &sw_frame
+                            } else {
+                                &decoded_frame
+                            };
+
+                            let w = source_frame.width();
+                            let h = source_frame.height();
+                            let fmt = source_frame.format();
+                            if w == 0 || h == 0 {
+                                continue;
                             }
-                            &yuv_frame
-                        };
 
-                        seq += 1;
-                        fps_frames += 1;
-                        let decode_us = decode_started.elapsed().as_micros() as u32;
-                        let pts_ms = stream_start.elapsed().as_millis() as u32;
+                            let frame_to_pack: &VideoFrame = if fmt == Pixel::YUV420P {
+                                source_frame
+                            } else {
+                                let needs_new_scaler = match &scaler {
+                                    Some((_, sw, sh, sfmt)) => {
+                                        *sw != w || *sh != h || *sfmt != fmt
+                                    }
+                                    None => true,
+                                };
+                                if needs_new_scaler {
+                                    let sc = ScalerContext::get(
+                                        fmt,
+                                        w,
+                                        h,
+                                        Pixel::YUV420P,
+                                        w,
+                                        h,
+                                        ScalerFlags::FAST_BILINEAR,
+                                    )
+                                    .map_err(|e| {
+                                        StreamSessionError::Other {
+                                            message: format!("Error creando sws_scale: {}", e),
+                                            received_bytes: total_bytes_read,
+                                        }
+                                    })?;
+                                    scaler = Some((sc, w, h, fmt));
+                                }
+                                if let Some((ref mut sc, _, _, _)) = scaler {
+                                    sc.run(source_frame, &mut yuv_frame).map_err(|e| {
+                                        StreamSessionError::Other {
+                                            message: format!(
+                                                "Error convirtiendo pixel format: {}",
+                                                e
+                                            ),
+                                            received_bytes: total_bytes_read,
+                                        }
+                                    })?;
+                                }
+                                &yuv_frame
+                            };
 
-                        let packed = Arc::new(pack_yuv420p_packet(
-                            frame_to_pack,
-                            seq,
-                            decode_us,
-                            pts_ms,
-                        ));
+                            seq += 1;
+                            fps_frames += 1;
+                            let decode_us = decode_started.elapsed().as_micros() as u32;
+                            let pts_ms = stream_start.elapsed().as_millis() as u32;
 
-                        if let Ok(mut guard) = latest_frame.lock() {
-                            *guard = Some(packed);
+                            // Bytes refcounted zero-copy para el servidor WebSocket
+                            let packed = Bytes::from(pack_yuv420p_packet(
+                                frame_to_pack,
+                                seq,
+                                decode_us,
+                                pts_ms,
+                            ));
+
+                            if let Ok(mut guard) = latest_frame.lock() {
+                                *guard = Some((seq, packed));
+                            }
+                            let _ = frame_seq_tx.send(seq);
+
+                            let elapsed_win = fps_window_start.elapsed().as_secs_f32();
+                            if elapsed_win >= 0.5 || seq == 1 {
+                                let fps = if elapsed_win > 0.05 {
+                                    (fps_frames as f32) / elapsed_win
+                                } else {
+                                    0.0
+                                };
+                                let kbps = if elapsed_win > 0.05 {
+                                    ((bytes_window as f32 * 8.0) / elapsed_win / 1000.0) as u32
+                                } else {
+                                    0
+                                };
+                                if let Ok(mut s) = stats_ref.lock() {
+                                    s.connected = true;
+                                    s.hw_accel = if is_hw_vaapi {
+                                        "VA-API".to_string()
+                                    } else {
+                                        "CPU".to_string()
+                                    };
+                                    s.width = w;
+                                    s.height = h;
+                                    s.fps = (fps * 10.0).round() / 10.0;
+                                    s.decode_ms = (decode_us as f32 / 100.0).round() / 10.0;
+                                    s.kbps = kbps;
+                                    s.frame_seq = seq;
+                                    s.error = None;
+                                }
+                                if elapsed_win >= 0.5 {
+                                    fps_window_start = Instant::now();
+                                    fps_frames = 0;
+                                    bytes_window = 0;
+                                }
+                            }
                         }
-                        let _ = frame_seq_tx.send(seq);
-
-                        let elapsed_win = fps_window_start.elapsed().as_secs_f32();
-                        if elapsed_win >= 0.5 {
-                            let fps = (fps_frames as f32) / elapsed_win;
-                            let kbps = ((bytes_window as f32 * 8.0) / elapsed_win / 1000.0) as u32;
-                            if let Ok(mut s) = stats_ref.lock() {
-                                s.connected = true;
-                                s.width = w;
-                                s.height = h;
-                                s.fps = (fps * 10.0).round() / 10.0;
-                                s.decode_ms = (decode_us as f32 / 100.0).round() / 10.0;
-                                s.kbps = kbps;
-                                s.frame_seq = seq;
-                                s.error = None;
+                    }
+                    Err(_) => {
+                        // Si VA-API falla en los primeros paquetes (perfil o driver incompatible), caer a CPU limpio
+                        if opened.vaapi_enabled && seq == 0 {
+                            vaapi_init_errors += 1;
+                            if vaapi_init_errors >= 3 {
+                                if let Ok(cpu_dec) = open_h264_decoder(decoder_threads, false) {
+                                    opened = cpu_dec;
+                                    if let Ok(mut s) = stats_ref.lock() {
+                                        s.hw_accel = "CPU".to_string();
+                                    }
+                                    let _ = opened.decoder.send_packet(&pkt);
+                                }
                             }
-                            fps_window_start = Instant::now();
-                            fps_frames = 0;
-                            bytes_window = 0;
                         }
                     }
                 }
@@ -799,6 +1079,15 @@ fn decode_tcp_h264_session<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserves_cpu_headroom_on_two_core_laptops() {
+        assert_eq!(compute_decoder_threads(4, 2, false), 1);
+        assert_eq!(compute_decoder_threads(4, 1, false), 1);
+        assert_eq!(compute_decoder_threads(4, 8, false), 4);
+        assert_eq!(compute_decoder_threads(16, 4, false), 3);
+        assert_eq!(compute_decoder_threads(4, 8, true), 1);
+    }
 
     #[test]
     fn packs_yuv420p_packet_with_molx_header() {
@@ -829,7 +1118,6 @@ mod tests {
             let _ = ffmpeg_next::init();
         });
 
-        // SPS + PPS + IDR + P-frame Annex-B (64x64 YUV420p)
         const H264_SAMPLE: &[u8] = &[
             0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00,
             0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c, 0x48, 0x99, 0x20, 0x00,
@@ -850,14 +1138,14 @@ mod tests {
 
         let mut tcp = connect_tcp_with_timeout("127.0.0.1", port, Duration::from_secs(2)).unwrap();
         let running = AtomicBool::new(true);
-        let latest_frame = Arc::new(Mutex::new(None));
+        let latest_frame: LatestFrameSlot = Arc::new(Mutex::new(None));
         let (seq_tx, _seq_rx) = watch::channel(0u64);
         let stats = Arc::new(Mutex::new(StreamStats::default()));
 
         let _ = decode_tcp_h264_session(&mut tcp, 2, &running, &latest_frame, &seq_tx, &stats);
         let _ = server_thread.join();
 
-        let packet = latest_frame
+        let (_, packet) = latest_frame
             .lock()
             .unwrap()
             .clone()
@@ -881,7 +1169,7 @@ mod tests {
         });
 
         let running = Arc::new(AtomicBool::new(true));
-        let latest_frame = Arc::new(Mutex::new(None));
+        let latest_frame: LatestFrameSlot = Arc::new(Mutex::new(None));
         let (seq_tx, _seq_rx) = watch::channel(0u64);
         let stats = Arc::new(Mutex::new(StreamStats {
             active: true,

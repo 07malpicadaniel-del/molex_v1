@@ -13,7 +13,11 @@ interface YuvCanvasProps {
   onWheelInput: (dx: number, dy: number) => void;
   onFrameMetrics?: (metrics: { width: number; height: number; fps: number }) => void;
   onFocusCanvas?: () => void;
+  onRegisterInputSender?: (sender: ((datagram: string) => boolean) | null) => void;
 }
+
+const ACK_PACKET = new Uint8Array([0x06]);
+const MOUSE_MIN_INTERVAL_MS = 12;
 
 const VERTEX_SHADER_SRC = `
   attribute vec2 a_pos;
@@ -82,12 +86,63 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
   onWheelInput,
   onFrameMetrics,
   onFocusCanvas,
+  onRegisterInputSender,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null);
   const videoSizeRef = useRef<{ width: number; height: number }>({ width: 1920, height: 1080 });
+
+  const wsRef = useRef<WebSocket | null>(null);
   const latestMoveRef = useRef<{ x: number; y: number } | null>(null);
   const moveRafRef = useRef<number | null>(null);
+  const lastMoveSentTsRef = useRef<number>(0);
+
+  const sendViaWs = (datagram: string): boolean => {
+    const sock = wsRef.current;
+    if (sock && sock.readyState === WebSocket.OPEN) {
+      sock.send(datagram);
+      return true;
+    }
+    return false;
+  };
+
+  // Mantener rectángulo del contenedor cacheado para evitar layout reflows en cada mousemove
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const refreshRect = () => {
+      const r = el.getBoundingClientRect();
+      rectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height };
+    };
+
+    refreshRect();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(refreshRect) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", refreshRect);
+
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", refreshRect);
+    };
+  }, []);
+
+  useEffect(() => {
+    onRegisterInputSender?.(sendViaWs);
+    return () => {
+      onRegisterInputSender?.(null);
+    };
+  }, [onRegisterInputSender]);
+
+  useEffect(() => {
+    return () => {
+      if (moveRafRef.current !== null) {
+        cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -114,7 +169,6 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
 
     const quadBuffer = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
-    // Pos X, Pos Y, U, V
     gl.bufferData(
       gl.ARRAY_BUFFER,
       new Float32Array([
@@ -146,16 +200,28 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
     let allocatedH = 0;
     let disposed = false;
     let rafId = 0;
+    let rafScheduled = false;
     let fpsCounter = 0;
     let fpsLastTs = performance.now();
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+
+    const sendAck = () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(ACK_PACKET);
+      }
+    };
 
     const renderFrame = () => {
+      rafScheduled = false;
       if (disposed) return;
-      rafId = requestAnimationFrame(renderFrame);
 
       const buf = pendingBuffer;
-      if (!buf || buf.byteLength < 24) return;
       pendingBuffer = null;
+      if (!buf || buf.byteLength < 24) {
+        sendAck();
+        return;
+      }
 
       const view = new DataView(buf);
       // Magic "MOLX" = 0x4D 0x4F 0x4C 0x58
@@ -165,25 +231,35 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
         view.getUint8(2) !== 0x4c ||
         view.getUint8(3) !== 0x58
       ) {
+        sendAck();
         return;
       }
 
       const width = view.getUint32(4, true);
       const height = view.getUint32(8, true);
-      if (width === 0 || height === 0) return;
+      if (width === 0 || height === 0) {
+        sendAck();
+        return;
+      }
 
       const chromaW = Math.ceil(width / 2);
       const chromaH = Math.ceil(height / 2);
       const yLen = width * height;
       const uLen = chromaW * chromaH;
       const vLen = chromaW * chromaH;
-      if (buf.byteLength < 24 + yLen + uLen + vLen) return;
+      if (buf.byteLength < 24 + yLen + uLen + vLen) {
+        sendAck();
+        return;
+      }
 
-      const yBytes = new Uint8Array(buf, 24, yLen);
-      const uBytes = new Uint8Array(buf, 24 + yLen, uLen);
-      const vBytes = new Uint8Array(buf, 24 + yLen + uLen, vLen);
+      // Vistas subarray sin copia sobre el ArrayBuffer recibido por WebSocket
+      const raw = new Uint8Array(buf);
+      const yPlane = raw.subarray(24, 24 + yLen);
+      const uPlane = raw.subarray(24 + yLen, 24 + yLen + uLen);
+      const vPlane = raw.subarray(24 + yLen + uLen, 24 + yLen + uLen + vLen);
+      const dimensionsChanged = allocatedW !== width || allocatedH !== height;
 
-      if (allocatedW !== width || allocatedH !== height) {
+      if (dimensionsChanged) {
         allocatedW = width;
         allocatedH = height;
         videoSizeRef.current = { width, height };
@@ -202,7 +278,7 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
           0,
           gl.LUMINANCE,
           gl.UNSIGNED_BYTE,
-          yBytes
+          yPlane
         );
 
         gl.activeTexture(gl.TEXTURE1);
@@ -216,7 +292,7 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
           0,
           gl.LUMINANCE,
           gl.UNSIGNED_BYTE,
-          uBytes
+          uPlane
         );
 
         gl.activeTexture(gl.TEXTURE2);
@@ -230,7 +306,7 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
           0,
           gl.LUMINANCE,
           gl.UNSIGNED_BYTE,
-          vBytes
+          vPlane
         );
       } else {
         gl.activeTexture(gl.TEXTURE0);
@@ -244,7 +320,7 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
           height,
           gl.LUMINANCE,
           gl.UNSIGNED_BYTE,
-          yBytes
+          yPlane
         );
 
         gl.activeTexture(gl.TEXTURE1);
@@ -258,7 +334,7 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
           chromaH,
           gl.LUMINANCE,
           gl.UNSIGNED_BYTE,
-          uBytes
+          uPlane
         );
 
         gl.activeTexture(gl.TEXTURE2);
@@ -272,11 +348,14 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
           chromaH,
           gl.LUMINANCE,
           gl.UNSIGNED_BYTE,
-          vBytes
+          vPlane
         );
       }
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      // Backpressure real: notificar al backend justo tras pintar el cuadro en WebGL
+      sendAck();
 
       fpsCounter += 1;
       const now = performance.now();
@@ -288,23 +367,31 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
       }
     };
 
-    rafId = requestAnimationFrame(renderFrame);
-
-    let ws: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
+    const scheduleRender = () => {
+      if (!rafScheduled && !disposed) {
+        rafScheduled = true;
+        rafId = requestAnimationFrame(renderFrame);
+      }
+    };
 
     const connectWs = () => {
       if (disposed) return;
       ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
+      wsRef.current = ws;
+
       ws.onmessage = (evt) => {
         if (evt.data instanceof ArrayBuffer) {
           pendingBuffer = evt.data;
+          scheduleRender();
         }
       };
       ws.onclose = () => {
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
         if (!disposed) {
-          reconnectTimer = window.setTimeout(connectWs, 500);
+          reconnectTimer = window.setTimeout(connectWs, 400);
         }
       };
       ws.onerror = () => {
@@ -318,6 +405,9 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
       disposed = true;
       cancelAnimationFrame(rafId);
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
       ws?.close();
       gl.deleteTexture(texY);
       gl.deleteTexture(texU);
@@ -329,11 +419,16 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
     };
   }, [wsUrl, onFrameMetrics]);
 
-  // Mapeo matemático idéntico al de la app móvil para descartar zonas de letterbox/pillarbox
+  // Mapeo matemático sin layout reflow (usa rectángulo cacheado por ResizeObserver)
   const mapClientCoords = (clientX: number, clientY: number): [number, number] | null => {
-    const container = containerRef.current;
-    if (!container) return null;
-    const rect = container.getBoundingClientRect();
+    let rect = rectRef.current;
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      const container = containerRef.current;
+      if (!container) return null;
+      const r = container.getBoundingClientRect();
+      rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+      rectRef.current = rect;
+    }
     if (rect.width <= 0 || rect.height <= 0) return null;
 
     const { width: imgW, height: imgH } = videoSizeRef.current;
@@ -374,17 +469,35 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
     return [normX, normY];
   };
 
+  const flushPendingMove = () => {
+    const pos = latestMoveRef.current;
+    if (!pos) return;
+    latestMoveRef.current = null;
+    lastMoveSentTsRef.current = performance.now();
+    // Envío compacto fire-and-forget directo por WebSocket local (sin JSON Tauri IPC)
+    if (!sendViaWs(`M:${pos.x.toFixed(5)},${pos.y.toFixed(5)}`)) {
+      onMouseMoveNorm(pos.x, pos.y);
+    }
+  };
+
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     const mapped = mapClientCoords(e.clientX, e.clientY);
     if (!mapped) return;
     latestMoveRef.current = { x: mapped[0], y: mapped[1] };
+
     if (moveRafRef.current === null) {
-      moveRafRef.current = requestAnimationFrame(() => {
-        moveRafRef.current = null;
-        if (latestMoveRef.current) {
-          onMouseMoveNorm(latestMoveRef.current.x, latestMoveRef.current.y);
-        }
-      });
+      const scheduleMove = () => {
+        moveRafRef.current = requestAnimationFrame((now) => {
+          moveRafRef.current = null;
+          if (!latestMoveRef.current) return;
+          if (now - lastMoveSentTsRef.current >= MOUSE_MIN_INTERVAL_MS) {
+            flushPendingMove();
+          } else {
+            scheduleMove();
+          }
+        });
+      };
+      scheduleMove();
     }
   };
 
@@ -392,20 +505,30 @@ export const YuvCanvas: React.FC<YuvCanvasProps> = ({
     onFocusCanvas?.();
     const mapped = mapClientCoords(e.clientX, e.clientY);
     if (!mapped) return;
-    onMouseButtonNorm(mapped[0], mapped[1], browserButtonToName(e.button), true);
+    latestMoveRef.current = null;
+    const btn = browserButtonToName(e.button);
+    if (!sendViaWs(`C:${mapped[0].toFixed(5)},${mapped[1].toFixed(5)},${btn},1`)) {
+      onMouseButtonNorm(mapped[0], mapped[1], btn, true);
+    }
   };
 
   const handleMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
     const mapped = mapClientCoords(e.clientX, e.clientY);
     if (!mapped) return;
-    onMouseButtonNorm(mapped[0], mapped[1], browserButtonToName(e.button), false);
+    latestMoveRef.current = null;
+    const btn = browserButtonToName(e.button);
+    if (!sendViaWs(`C:${mapped[0].toFixed(5)},${mapped[1].toFixed(5)},${btn},0`)) {
+      onMouseButtonNorm(mapped[0], mapped[1], btn, false);
+    }
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     const dy = e.deltaY === 0 ? 0 : e.deltaY < 0 ? 1 : -1;
     const dx = e.deltaX === 0 ? 0 : e.deltaX < 0 ? -1 : 1;
     if (dx !== 0 || dy !== 0) {
-      onWheelInput(dx, dy);
+      if (!sendViaWs(`W:${dx},${dy}`)) {
+        onWheelInput(dx, dy);
+      }
     }
   };
 

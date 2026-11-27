@@ -1,8 +1,10 @@
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use tokio::net::TcpStream;
 use tokio::process::Command;
+use tokio::task::JoinSet;
 
 use crate::models::{DeviceProfile, MolexError, TailscalePeer, TailscaleStatus};
 use crate::ssh_video::get_rt;
@@ -11,6 +13,114 @@ use crate::ssh_video::get_rt;
 pub struct ConnectionCandidate {
     pub host: String,
     pub via_tailscale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRaceResult {
+    pub candidate: ConnectionCandidate,
+    pub rtt_ms: u32,
+}
+
+async fn race_port(
+    candidates: &[ConnectionCandidate],
+    port: u16,
+    timeout: Duration,
+) -> Option<RouteRaceResult> {
+    if candidates.is_empty() || port == 0 {
+        return None;
+    }
+
+    let has_lan = candidates.iter().any(|c| !c.via_tailscale);
+    let mut set = JoinSet::new();
+    for cand in candidates {
+        let cand_clone = cand.clone();
+        set.spawn(async move {
+            let addr = format!("{}:{}", cand_clone.host, port);
+            let started = Instant::now();
+            match tokio::time::timeout(timeout, TcpStream::connect(&addr)).await {
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    Some(RouteRaceResult {
+                        candidate: cand_clone,
+                        rtt_ms: started.elapsed().as_millis().max(1) as u32,
+                    })
+                }
+                _ => None,
+            }
+        });
+    }
+
+    let mut first_tailscale: Option<RouteRaceResult> = None;
+    let mut lan_grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next_res = if let Some(deadline) = lan_grace_deadline {
+            match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(Some(res)) => Some(res),
+                Ok(None) | Err(_) => break,
+            }
+        } else {
+            set.join_next().await
+        };
+
+        let Some(joined) = next_res else {
+            break;
+        };
+        if let Ok(Some(winner)) = joined {
+            if !winner.candidate.via_tailscale {
+                // LAN directa respondió: gana de inmediato evitando overhead de cifrado doble WireGuard + MTU 1280
+                set.abort_all();
+                return Some(winner);
+            }
+            if first_tailscale.is_none() {
+                first_tailscale = Some(winner);
+                if !has_lan {
+                    set.abort_all();
+                    return first_tailscale;
+                }
+                // Breve ventana de 35 ms para dar oportunidad a LAN directa si ambos están en la misma red local
+                lan_grace_deadline =
+                    Some(tokio::time::Instant::now() + Duration::from_millis(35));
+            }
+        }
+    }
+
+    set.abort_all();
+    first_tailscale
+}
+
+/// Realiza un sondeo TCP rápido en paralelo sobre todos los candidatos (`video_port` con timeout 400 ms),
+/// priorizando LAN directa cuando ambos equipos están en la misma red local y cayendo a Tailscale fuera de casa.
+/// Si `video_port` no responde aún, sondea en paralelo `ssh_port`.
+pub async fn race_fastest_candidate(
+    candidates: &[ConnectionCandidate],
+    video_port: u16,
+    ssh_port: u16,
+    video_timeout: Duration,
+) -> Option<RouteRaceResult> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        let single = &candidates[0];
+        if let Some(res) = race_port(candidates, video_port, video_timeout).await {
+            return Some(res);
+        }
+        return race_port(candidates, ssh_port, Duration::from_millis(1200))
+            .await
+            .or_else(|| {
+                Some(RouteRaceResult {
+                    candidate: single.clone(),
+                    rtt_ms: 0,
+                })
+            });
+    }
+
+    if let Some(winner) = race_port(candidates, video_port, video_timeout).await {
+        return Some(winner);
+    }
+
+    race_port(candidates, ssh_port, Duration::from_millis(1200)).await
 }
 
 /// Ordena los hosts candidatos priorizando `tailscale_ip` cuando Tailscale local
@@ -364,5 +474,60 @@ mod tests {
 
         let down_cands = resolve_connection_candidates(&profile, None);
         assert_eq!(down_cands[0].host, "192.168.100.172");
+    }
+
+    #[tokio::test]
+    async fn race_prefers_fast_lan_over_tailscale_and_falls_back_when_lan_down() {
+        use tokio::net::TcpListener;
+
+        let lan_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = lan_listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = lan_listener.accept().await;
+        });
+
+        let cands = vec![
+            ConnectionCandidate {
+                host: "100.64.0.99".into(),
+                via_tailscale: true,
+            },
+            ConnectionCandidate {
+                host: "127.0.0.1".into(),
+                via_tailscale: false,
+            },
+        ];
+
+        let winner = race_fastest_candidate(&cands, port, 22, Duration::from_millis(400))
+            .await
+            .expect("LAN loopback debe ganar");
+        assert_eq!(winner.candidate.host, "127.0.0.1");
+        assert!(!winner.candidate.via_tailscale);
+        let _ = accept_task.await;
+
+        // Ahora simulamos LAN inalcanzable y Tailscale activo en loopback
+        let ts_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ts_port = ts_listener.local_addr().unwrap().port();
+        let ts_accept = tokio::spawn(async move {
+            let _ = ts_listener.accept().await;
+        });
+
+        let fallback_cands = vec![
+            ConnectionCandidate {
+                host: "198.51.100.254".into(), // TEST-NET-2 no alcanzable
+                via_tailscale: false,
+            },
+            ConnectionCandidate {
+                host: "127.0.0.1".into(),
+                via_tailscale: true,
+            },
+        ];
+
+        let fb_winner =
+            race_fastest_candidate(&fallback_cands, ts_port, 22, Duration::from_millis(300))
+                .await
+                .expect("Debe caer al candidato Tailscale activo");
+        assert!(fb_winner.candidate.via_tailscale);
+        assert_eq!(fb_winner.candidate.host, "127.0.0.1");
+        let _ = ts_accept.await;
     }
 }

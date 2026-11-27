@@ -9,11 +9,11 @@ import type {
   DeviceProfile,
   MacDetectedEvent,
   MonitorInfo,
+  StreamQuality,
   StreamStats,
   TailscaleStatus,
   VideoEndpointInfo,
   WakeProgress,
-  WakeResult,
 } from "../types/molex";
 
 export const molexApi = {
@@ -31,7 +31,7 @@ export const molexApi = {
   sendWol: (mac: string, broadcastIp?: string | null) =>
     invoke<void>("send_wol", { mac, broadcastIp: broadcastIp ?? null }),
   wakeAndWaitDevice: (profile: DeviceProfile) =>
-    invoke<WakeResult>("wake_and_wait_device", { profile }),
+    invoke<void>("wake_and_wait_device", { profile }),
   detectRemoteMac: (profile: DeviceProfile) =>
     invoke<string>("detect_remote_mac", { profile }),
   onWakeProgress: (handler: (progress: WakeProgress) => void): Promise<UnlistenFn> =>
@@ -45,6 +45,8 @@ export const molexApi = {
 
   getMonitors: () => invoke<MonitorInfo[]>("get_monitors"),
   switchMonitor: (monitorName: string) => invoke<void>("switch_monitor", { monitorName }),
+  setStreamQuality: (quality: StreamQuality) =>
+    invoke<StreamQuality>("set_stream_quality", { quality }),
   restartVideoStream: () => invoke<void>("restart_video_stream"),
   getVideoEndpoint: () => invoke<VideoEndpointInfo>("get_video_endpoint"),
   getStreamStats: () => invoke<StreamStats>("get_stream_stats"),
@@ -72,6 +74,7 @@ export const molexApi = {
     invoke<void>("input_key", { linuxKeycode, stateVal }).catch(() => {}),
   inputKeyCombo: (keycodes: number[]) =>
     invoke<void>("input_key_combo", { keycodes }).catch(() => {}),
+  inputReleaseAll: () => invoke<void>("input_release_all").catch(() => {}),
 
   setFullscreen: async (fullscreen: boolean) => {
     try {
